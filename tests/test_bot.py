@@ -1379,13 +1379,13 @@ def test_render_xray_without_scores_survives():
          "scores": None, "swept": False, "clean_impulse": False, "reasons": [],
          "wait_hours": None, "hold_hours": None, "trail_moves": 0, "trail_peak_r": None}
     txt = templates.render_xray(x)
-    assert "не исполнился" in txt and "Уверенность движка: 61%" in txt
+    assert "не исполнился" in txt and "Уверенность" not in txt
     assert "суб-скор" not in txt
 
 
 def test_render_xray_hides_sub_scores():
-    """Суб-скоры confidence — внутренняя таксономия скоринга: в рентгене только итоговая
-    уверенность (то же число, что «🔎 N%» в посте сигнала), итог — «по журналу»."""
+    """Суб-скоры confidence — внутренняя таксономия скоринга, а с 22.11 и итоговая уверенность
+    не показывается (не предсказывала исход); итог — «по журналу»."""
     from app.delivery import templates
     x = {"id": 812, "symbol": "SOL/USDT:USDT", "side": "LONG", "timeframe": "1h",
          "status": "stopped", "setup": "LTF-OB", "entry": 150.0, "stop": 147.0,
@@ -1394,7 +1394,7 @@ def test_render_xray_hides_sub_scores():
          "swept": True, "clean_impulse": True, "reasons": [], "wait_hours": 2.0,
          "hold_hours": 9.0, "trail_moves": 4, "trail_peak_r": 2.85}
     txt = templates.render_xray(x)
-    assert "Уверенность движка: 72% (как в сигнале)" in txt
+    assert "Уверенность" not in txt and "72%" not in txt
     assert "итог по журналу <b>+2.60R</b>" in txt
     for leak in ("█", "░", "контекст старшего ТФ", "слома структуры", "конфлюэнс",
                  "0.80", "confidence", "LTF"):
@@ -1718,3 +1718,17 @@ def test_channel_audit_entry_points():
     assert "@username канала" in bot.CHECK_HOWTO and "@username канала" in signal_check.HELP
     rows = bot.audit_markup().inline_keyboard
     assert rows[0][0].url == bot.CHANNEL_URL and rows[1][0].callback_data == "audit_again"
+
+
+def test_signal_posts_hide_confidence():
+    """22.11: «уверенность» в постах не предсказывала исход (495 сделок с июня, верхняя четверть
+    −0.03R против +0.29R у нижней) — в канале, в личке и в тексте движка её больше нет."""
+    from app.core.signal_engine import Side, Signal
+    from app.delivery import templates
+    sig = Signal(symbol="BTC/USDT:USDT", side=Side.LONG, timeframe="1h", entry=100.0, stop=95.0,
+                 take_profits=[110.0], risk_reward=2.0, confidence=0.87,
+                 reasons=["тест"], created_at="2026-11-22T12:00:00+00:00",
+                 indicators_snapshot={})
+    for txt in (templates.render_signal_channel(sig, 1), templates.render_signal_dm(sig, 1),
+                sig.format_message()):
+        assert "87%" not in txt and "Уверенность" not in txt and "🔎" not in txt

@@ -106,7 +106,7 @@ def test_build_signal_chart_html_structure():
     # полные цены в подписях уровней ({:g} срезал бы 104250.5 до 104250)
     assert "104250.5" in html and "103180" in html and "106670" in html
     assert "LONG" in html and 'side-pill long' in html
-    assert "R/R 1:2.3" in html and "82%" in html
+    assert "R/R 1:2.3" in html and "82%" not in html      # уверенность не показываем (22.11)
     assert "Не финансовый совет" in html and "@rsi_range" in html
 
 

@@ -643,7 +643,7 @@ def build_signal_chart_html(data: dict) -> str:
                      exit_price=data.get("exit_price"), result_r=result_r,
                      exit_index=data.get("exit_index"), signal_index=data.get("signal_index"))
     n = len(data["candles"])
-    meta = _esc(f"R/R 1:{data['rr']:.1f} · уверенность {data['confidence_pct']:.0f}% · "
+    meta = _esc(f"R/R 1:{data['rr']:.1f} · "
                 f"{n} {_plural(n, 'закрытый бар', 'закрытых бара', 'закрытых баров')}")
     if result_r is None:
         right, sub = f'<div class="chart-meta">{meta}</div>', ""

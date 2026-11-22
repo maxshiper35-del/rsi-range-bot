@@ -114,7 +114,6 @@ class Signal:
     def format_message(self) -> str:
         """Готовый текст для отправки в Telegram."""
         arrow = "🟢 LONG" if self.side == Side.LONG else "🔴 SHORT"
-        conf_bar = "▰" * round(self.confidence * 10) + "▱" * (10 - round(self.confidence * 10))
         tps = "\n".join(
             f"   • TP{i+1}: {_fmt(tp)}" for i, tp in enumerate(self.take_profits)
         )
@@ -130,7 +129,6 @@ class Signal:
             f"🛑 Стоп:  {_fmt(self.stop)}\n"
             f"🎯 Тейки:\n{tps}\n"
             f"⚖️ R/R до TP{len(self.take_profits)}: 1:{self.risk_reward:.1f}\n"
-            f"🔎 Уверенность: {conf_bar} {int(self.confidence * 100)}%\n"
             f"────────────────────\n"
             f"Почему:\n{reasons}\n\n"
             f"⚠️ Не финансовый совет. Риск на сделку — не больше 0,5–1% депозита: "

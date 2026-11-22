@@ -174,7 +174,7 @@ def render_signal_channel(sig: Signal, signal_id: int, same_as: int | None = Non
         f"{trail_line(sig)}"
         f"{same_level_line(same_as)}"
         f"🎯 Цели:  {tps}\n"
-        f"⚖️ R/R 1:{sig.risk_reward:.1f}    🔎 {int(sig.confidence * 100)}%\n"
+        f"⚖️ R/R 1:{sig.risk_reward:.1f}\n"
         f"<blockquote expandable>Почему:\n{reasons}</blockquote>\n{LINE}\n"
         "⚠️ Не финсовет. Риск 0,5–1% на сделку.\n"
         "🔔 Сигналы в личку + статистика: @rsirange_bot"
@@ -184,8 +184,6 @@ def render_signal_channel(sig: Signal, signal_id: int, same_as: int | None = Non
 def render_signal_dm(sig: Signal, signal_id: int, same_as: int | None = None) -> str:
     """Полный сигнал в личку подписчику (платные/админы/free до лимита). same_as — как в
     render_signal_channel."""
-    conf10 = round(sig.confidence * 10)
-    conf_bar = "▰" * conf10 + "▱" * (10 - conf10)
     tps = "\n".join(
         f"   • TP{i}: <code>{_price(tp)}</code>  ({_tp_r(sig.entry, sig.stop, tp):.1f}R)"
         for i, tp in enumerate(sig.take_profits, 1))
@@ -201,7 +199,6 @@ def render_signal_dm(sig: Signal, signal_id: int, same_as: int | None = None) ->
         f"{same_level_line(same_as)}"
         f"🎯 Тейки:\n{tps}\n"
         f"⚖️ R/R до TP{len(sig.take_profits)}: 1:{sig.risk_reward:.1f}\n"
-        f"🔎 Уверенность: {conf_bar} {int(sig.confidence * 100)}%\n"
         f"<blockquote expandable>Почему:\n{reasons}</blockquote>\n"
         "⚠️ Не финансовый совет. Риск на сделку — не больше 0,5–1% депозита: серии стопов бывают."
     )
@@ -648,7 +645,9 @@ def render_xray(x: dict, free_for_all: bool = False) -> str:
         lines.append(f"Лимитка ждала филла {x['wait_hours']:g}ч"
                      + (f", в позиции {x['hold_hours']:g}ч"
                         if x.get("hold_hours") is not None else ""))
-    lines.append(f"{LINE}\nУверенность движка: {int(x['confidence'] * 100)}% (как в сигнале)")
+    # «Уверенность движка» убрана 22.11: на 495 сделках с июня она не предсказывала исход
+    # (верхняя четверть −0.03R против +0.29R у нижней) — показывать её как довод нечестно.
+    lines.append(LINE)
     flags = []
     if x.get("swept"):
         flags.append("свип ликвидности перед входом — был")

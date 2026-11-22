@@ -49,7 +49,7 @@ def test_render_signal_escapes_injection():
 def test_render_signal_dm():
     txt = templates.render_signal_dm(_sig(confidence=0.8), 3)
     assert "<b>СИГНАЛ #3</b>" in txt
-    assert "▰▰▰▰▰▰▰▰▱▱ 80%" in txt
+    assert "80%" not in txt and "Уверенность" not in txt     # с 22.11 не показываем
     assert "TP1: <code>60893</code>" in txt and "TP2: <code>59000</code>" in txt
     assert "<blockquote expandable>" in txt
     assert "Не финансовый совет" in txt
