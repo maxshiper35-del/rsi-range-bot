@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd-агент: замер №30-Д — правило №28 на демо-счёте BingX (VST, виртуальные деньги).
+  Раз в минуту смотрит события сборщика №30; в час входа ставит шорт со стопом +30%, в 00:00 UTC
+  даты делистинга закрывает. Реальных денег не касается: sandbox проверяется в коде.
+  Регистрация: docs/measurements/2026-11-29-delist-demo.md. Данные — data/forward/delist/demo_*.
+  Установка:
+    cp deploy/launchagents/com.rsirange.delist-demo.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rsirange.delist-demo.plist
+  Снять: launchctl bootout gui/$(id -u)/com.rsirange.delist-demo
+  Остановить только новые входы: touch "/Users/mac/bot ctypto/data/forward/delist/DEMO_OFF"
+  Сводка: DATA_ROOT="/Users/mac/bot ctypto/data" .venv/bin/python -m scripts.delist_demo status
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.rsirange.delist-demo</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/mac/bot ctypto/.venv/bin/python</string>
+        <string>-m</string>
+        <string>scripts.delist_demo</string>
+        <string>tick</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/mac/bot ctypto</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>DATA_ROOT</key>
+        <string>/Users/mac/bot ctypto/data</string>
+    </dict>
+
+    <key>StartInterval</key>
+    <integer>60</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/mac/bot ctypto/logs/delist_demo.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/mac/bot ctypto/logs/delist_demo.log</string>
+</dict>
+</plist>
