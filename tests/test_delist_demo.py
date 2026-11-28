@@ -1,0 +1,395 @@
+"""Демо-шорт по делистингам (замер №30-Д): scripts/delist_demo.py и app/v2/demo_ledger.py.
+
+Биржа — подделка в памяти, часы — подменные: тесты не ходят в сеть и не ждут."""
+from __future__ import annotations
+
+import json
+import math
+from datetime import datetime, timezone
+
+import pytest
+
+from app.v2 import demo_ledger as L
+from scripts import delist_demo as dd
+
+H = 3_600_000
+T_REL = 1_800_000_000_000 // H * H + 30 * 60_000        # публикация в ХХ:30
+T_IN = dd.t_in_ms(T_REL)
+DELIST = datetime.fromtimestamp((T_IN + 3 * 24 * H) / 1000, timezone.utc).strftime("%Y-%m-%d")
+T_OUT = dd.t_out_ms(DELIST)
+SYM = "EPIC/USDT:USDT"
+
+
+class Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class FakeEx:
+    """Минимум ccxt.bingx, которым пользуется скрипт: hedge-счёт с одной монетой."""
+
+    def __init__(self, price=2.0, symbols=(SYM,)):
+        self.markets = {s: {"active": True, "swap": True,
+                            "limits": {"amount": {"min": 1.0}, "cost": {"min": 2.0}}}
+                        for s in symbols}
+        self.price = price
+        self.pos: dict = {}
+        self.orders: dict = {}
+        self.sent: list = []
+        self.cancelled: list = []
+        self.trades: list = []
+        self.fail_stop = False
+        self.n = 0
+
+    def market(self, s):
+        return self.markets[s]
+
+    def fetch_ticker(self, s):
+        return {"last": self.price}
+
+    def amount_to_precision(self, s, a):
+        return str(math.floor(a))
+
+    def price_to_precision(self, s, p):
+        return f"{p:.4f}"
+
+    def fetch_positions(self, symbols=None):
+        return [{"symbol": s, "side": side.lower(), "contracts": q, "entryPrice": self.price}
+                for (s, side), q in self.pos.items() if q > 0]
+
+    def create_order(self, symbol, typ, side, qty, price, params=None):
+        params = dict(params or {})
+        self.n += 1
+        oid = f"o{self.n}"
+        self.sent.append({"id": oid, "symbol": symbol, "type": typ, "side": side, "qty": qty,
+                          "params": params})
+        if "stopLossPrice" in params:
+            if self.fail_stop:
+                raise RuntimeError("101400 SL price rejected")
+            o = {"id": oid, "status": "open", "average": None, "amount": qty,
+                 "stop": params["stopLossPrice"]}
+        elif side == "sell":
+            self.pos[(symbol, "SHORT")] = self.pos.get((symbol, "SHORT"), 0.0) + qty
+            o = {"id": oid, "status": "closed", "average": self.price, "fee": {"cost": 0.075},
+                 "timestamp": dd.now_ms()}
+        else:
+            self.pos[(symbol, "SHORT")] -= qty
+            o = {"id": oid, "status": "closed", "average": self.price, "fee": {"cost": 0.075},
+                 "timestamp": dd.now_ms()}
+        self.orders[oid] = o
+        return dict(o)
+
+    def fetch_order(self, oid, symbol):
+        return dict(self.orders[oid])
+
+    def cancel_order(self, oid, symbol):
+        self.cancelled.append(oid)
+        self.orders[oid]["status"] = "canceled"
+
+    def fetch_my_trades(self, symbol, since=None, limit=None):
+        return list(self.trades)
+
+    def fetch_funding_history(self, symbol, since=None, limit=None):
+        return []
+
+    def trigger_stop(self, oid, px):
+        """Стоп сработал как на BingX: ордер closed без цены, исполнение — отдельной сделкой."""
+        o = self.orders[oid]
+        o["status"] = "closed"
+        self.pos[(SYM, "SHORT")] -= o["amount"]
+        self.trades.append({"side": "buy", "price": px, "timestamp": dd.now_ms(),
+                            "fee": {"cost": 0.1}, "info": {"positionSide": "SHORT"}})
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    clock = Clock(T_REL + 10 * 60_000)
+    monkeypatch.setattr(dd, "now_ms", clock)
+
+    def sleep(sec):
+        clock.t += max(1, int(sec * 1000))
+
+    return clock, sleep
+
+
+def add_event(token="EPIC", sym="EPICUSDT", release=T_REL, delist=DELIST, ann="abc-123-def-456"):
+    L.root().mkdir(parents=True, exist_ok=True)
+    with open(L.root() / "events.jsonl", "a") as f:
+        f.write(json.dumps({"ann": ann, "token": token, "sym": sym, "release": release,
+                            "first_seen": "2027-01-15T08:35:00+00:00", "delist": delist}) + "\n")
+
+
+def run(ex, sleep):
+    made = []
+
+    def factory():
+        made.append(1)
+        return ex
+
+    state = dd.tick(ex_factory=factory, sleep=sleep)
+    return state, len(made)
+
+
+def only(state):
+    return next(iter(state.values()))
+
+
+def test_entry_time_matches_paper_rule():
+    # публикация 08:30 → первый час не раньше 09:30 → 10:00; ровно 09:00 → 10:00
+    base = 1_800_000_000_000 // H * H
+    assert dd.t_in_ms(base + 30 * 60_000) == base + 2 * H
+    assert dd.t_in_ms(base) == base + H
+    assert dd.t_in_ms(base + 1) == base + 2 * H
+
+
+def test_waits_without_touching_exchange(env):
+    _clock, sleep = env
+    add_event()
+    state, made = run(FakeEx(), sleep)
+    assert only(state)["state"] == "pending" and made == 0
+
+
+def test_enters_short_with_own_stop(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN - 30_000                             # за 30 секунд до входа: тик ждёт
+    ex = FakeEx(price=2.0)
+    row = only(run(ex, sleep)[0])
+    assert clock.t >= T_IN and clock.t < T_IN + 2_000   # вошли в начале часа
+    entry, stop = ex.sent
+    assert (entry["side"], entry["qty"]) == ("sell", 75.0)          # 150 VST / 2.0
+    assert entry["params"]["positionSide"] == "SHORT"
+    assert entry["params"]["clientOrderID"].startswith("rsiD")
+    assert stop["side"] == "buy" and stop["params"]["stopLossPrice"] == pytest.approx(2.6)
+    assert stop["params"]["hedged"] is True and stop["params"]["reduceOnly"] is True
+    assert row["state"] == "open" and row["stop_id"] == stop["id"] and row["entry_px"] == 2.0
+    assert L.open_positions() == [{"symbol": SYM, "side": "SHORT", "qty": 75.0}]
+
+
+def test_late_event_is_skipped(env):
+    clock, sleep = env
+    clock.t = T_IN + dd.GRACE_MS + 1_000                # сборщик не работал: увидели поздно
+    add_event()
+    ex = FakeEx()
+    state, made = run(ex, sleep)
+    assert only(state)["state"] == "skipped" and made == 0 and not ex.sent
+
+
+def test_no_binance_perp_is_not_an_event(env):
+    _clock, sleep = env
+    add_event(sym=None)
+    assert only(run(FakeEx(), sleep)[0])["state"] == "skipped"
+
+
+def test_skips_when_bingx_has_no_perp(env):
+    clock, sleep = env
+    add_event(token="QUICK", sym="QUICKUSDT")
+    clock.t = T_IN
+    ex = FakeEx()
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "skipped" and "BingX" in row["note"] and not ex.sent
+
+
+def test_skips_when_bot_already_short(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx()
+    ex.pos[(SYM, "SHORT")] = 40.0                       # сделка executor по той же монете
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "skipped" and not ex.sent and ex.pos[(SYM, "SHORT")] == 40.0
+
+
+def test_stop_rejected_closes_position(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx()
+    ex.fail_stop = True
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "error" and "стоп не встал" in row["note"]
+    assert ex.pos[(SYM, "SHORT")] == 0.0                # без стопа позицию не держим
+    assert L.open_positions() == []
+
+
+def test_demo_off_blocks_new_entries(env):
+    clock, sleep = env
+    add_event()
+    (L.root() / "DEMO_OFF").write_text("")
+    clock.t = T_IN + 1_000
+    ex = FakeEx()
+    state, made = run(ex, sleep)
+    assert only(state)["state"] == "skipped" and made == 0 and not ex.sent
+
+
+def test_time_exit_cancels_only_own_stop(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    run(ex, sleep)
+    foreign = ex.create_order(SYM, "market", "buy", 5.0, None,
+                              params={"stopLossPrice": 9.9})["id"]     # чужой стоп
+    ex.price = 1.5
+    clock.t = T_OUT - 20_000
+    row = only(run(ex, sleep)[0])
+    assert clock.t >= T_OUT
+    assert ex.cancelled == [row["stop_id"]] and ex.orders[foreign]["status"] == "open"
+    assert ex.sent[-1]["side"] == "buy" and ex.sent[-1]["qty"] == 75.0
+    assert row["state"] == "closed" and row["how"] == "время"
+    assert row["gross"] == pytest.approx(0.25)
+    assert row["net"] == pytest.approx(0.25 - 0.15 / 150.0)            # минус две комиссии
+    assert L.open_positions() == []
+
+
+def test_stop_hit_is_recorded_from_trades(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    stop_id = only(run(ex, sleep)[0])["stop_id"]
+    clock.t = T_IN + 6 * 60_000
+    ex.trigger_stop(stop_id, 2.63)                      # исполнение хуже уровня стопа
+    sent_before = len(ex.sent)
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "closed" and row["how"] == "стоп" and row["exit_px"] == 2.63
+    assert row["gross"] == pytest.approx(-0.315)
+    assert len(ex.sent) == sent_before and not ex.cancelled          # ничего не слали и не снимали
+
+
+def test_open_position_is_checked_every_five_minutes(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx()
+    run(ex, sleep)
+    clock.t = T_IN + 60_000
+    assert run(ex, sleep)[1] == 0                       # через минуту биржу не трогаем
+    clock.t = T_IN + dd.CHECK_MS + 1_000
+    assert run(ex, sleep)[1] == 1
+
+
+def test_stop_cancelled_outside_is_restored(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx()
+    first = only(run(ex, sleep)[0])["stop_id"]
+    ex.orders[first]["status"] = "canceled"             # сняли вне скрипта
+    clock.t = T_IN + dd.CHECK_MS + 1_000
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "open" and row["stop_id"] != first
+    assert ex.orders[row["stop_id"]]["status"] == "open"
+
+
+def test_interrupted_entry_gets_its_stop(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx()
+    run(ex, sleep)
+    state = L.load()
+    row = only(state)
+    row.update(state="entering", stop_id=None)          # тик оборвался сразу после входа
+    L.save(state)
+    ex.sent.clear()
+    clock.t = T_IN + 60_000
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "open" and len(ex.sent) == 1 and "stopLossPrice" in ex.sent[0]["params"]
+
+
+def test_step_failure_keeps_position_for_retry(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx()
+    run(ex, sleep)
+    clock.t = T_OUT
+
+    def boom(*a, **k):
+        raise TimeoutError("сеть")
+
+    real, ex.fetch_positions = ex.fetch_positions, boom
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "open" and "TimeoutError" in row["last_error"]
+    ex.fetch_positions = real
+    clock.t = T_OUT + 60_000
+    assert only(run(ex, sleep)[0])["state"] == "closed"
+
+
+def test_sandbox_guard():
+    class Ex:
+        urls = {"api": {"swap": "https://open-api-vst.{hostname}/openApi"}}
+
+    dd.assert_sandbox(Ex())
+    Ex.urls = {"api": {"swap": "https://open-api.{hostname}/openApi"}}
+    with pytest.raises(RuntimeError):
+        dd.assert_sandbox(Ex())
+    Ex.urls = {"api": {"swap": "https://open-api-vst.{hostname}/openApi",
+                       "spot": "https://open-api.{hostname}/openApi"}}
+    with pytest.raises(RuntimeError):
+        dd.assert_sandbox(Ex())
+
+
+def test_ledger_survives_broken_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    assert L.open_positions() == []
+    L.root().mkdir(parents=True)
+    L.state_path().write_text("{не json")
+    assert L.open_positions() == []
+    L.state_path().write_text(json.dumps(["не", "словарь"]))
+    assert L.open_positions() == []
+
+
+def test_executor_does_not_call_demo_short_an_orphan(fresh_db, tmp_path, monkeypatch):
+    from app.v2 import bingx_executor as bx
+
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    ex = FakeEx()
+    ex.pos[(SYM, "SHORT")] = 75.0
+    assert len(bx.orphan_positions(ex)) == 1            # без учёта замера — сирота
+    L.save({"a:EPIC": {"state": "open", "symbol": SYM, "qty": 75.0}})
+    assert bx.orphan_positions(ex) == []
+    L.save({"a:EPIC": {"state": "closed", "symbol": SYM, "qty": 75.0}})
+    assert len(bx.orphan_positions(ex)) == 1            # закрытая сделка позицию не прикрывает
+
+
+def test_selftest_round_trip_cleans_up(env):
+    _clock, _sleep = env
+    L.root().mkdir(parents=True, exist_ok=True)
+    ex = FakeEx(price=0.1, symbols=("DOGE/USDT:USDT",))
+    out = dd.selftest(ex, "DOGE/USDT:USDT")
+    assert [o["side"] for o in ex.sent] == ["sell", "buy", "buy"]       # вход, стоп, закрытие
+    assert ex.sent[0]["qty"] == 100.0 and ex.cancelled == [ex.sent[1]["id"]]
+    assert out["статус стопа"] == "open" and out["стоп после снятия"] == "canceled"
+    assert out["осталось шорта"] == 0.0 and "selftest" not in L.load()
+
+
+def test_selftest_closes_position_even_if_stop_fails(env):
+    L.root().mkdir(parents=True, exist_ok=True)
+    ex = FakeEx(price=0.1, symbols=("DOGE/USDT:USDT",))
+    ex.fail_stop = True
+    with pytest.raises(RuntimeError):
+        dd.selftest(ex, "DOGE/USDT:USDT")
+    assert ex.pos[("DOGE/USDT:USDT", "SHORT")] == 0.0 and "selftest" not in L.load()
+
+
+def test_selftest_refuses_when_bot_is_short(env):
+    L.root().mkdir(parents=True, exist_ok=True)
+    ex = FakeEx(price=0.1, symbols=("DOGE/USDT:USDT",))
+    ex.pos[("DOGE/USDT:USDT", "SHORT")] = 50.0
+    with pytest.raises(SystemExit):
+        dd.selftest(ex, "DOGE/USDT:USDT")
+    assert not ex.sent
+
+
+def test_tick_ignores_selftest_row(env):
+    _clock, sleep = env
+    L.save({"selftest": {"selftest": True, "state": "entering", "symbol": SYM, "qty": 1.0,
+                         "t_in": T_IN, "t_out": T_OUT, "token": "SELFTEST"}})
+    state, made = run(FakeEx(), sleep)
+    assert made == 0 and state["selftest"]["state"] == "entering"

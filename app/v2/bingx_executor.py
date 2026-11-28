@@ -1543,7 +1543,10 @@ def _match_orphans(positions: list, tracked: list, tol: float = 0.02) -> list:
 def orphan_positions(ex) -> list:
     tracked = db.query("SELECT symbol, side, qty FROM executor_orders "
                        "WHERE state IN ('placing','placed','filled')")
-    return _match_orphans(ex.fetch_positions(), tracked)
+    # демо-шорты по делистингам (замер №30-Д) ведёт scripts/delist_demo.py в своём учёте:
+    # для executor это не сироты, и /executor sweep их не закрывает
+    from app.v2 import demo_ledger
+    return _match_orphans(ex.fetch_positions(), list(tracked) + demo_ledger.open_positions())
 
 
 def _orphan_line(o: dict) -> str:
