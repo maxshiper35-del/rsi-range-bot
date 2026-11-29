@@ -7,6 +7,7 @@
   .venv/bin/python -m scripts.delist_demo status    # что ждёт, что открыто, что закрыто
   .venv/bin/python -m scripts.delist_demo check     # связь с демо-счётом, ордеров не ставит
   .venv/bin/python -m scripts.delist_demo selftest  # пробный круг на 10 VST (шорт, стоп, закрытие)
+  .venv/bin/python -m scripts.delist_demo ping      # пробное уведомление админам в Telegram
 
 События берутся из events.jsonl сборщика №30 (scripts/delist_forward.py) — своей ленты
 у скрипта нет. По каждому событию ровно одна сделка:
@@ -25,6 +26,10 @@ executor бота, поэтому:
   * позиции замера видны executor через app/v2/demo_ledger.py и не считаются сиротами.
 Файл DEMO_OFF в папке данных замера останавливает новые входы; открытые позиции скрипт
 продолжает вести до выхода.
+
+УВЕДОМЛЕНИЯ. Каждый шаг сделки (новое событие, пропуск, вход, стоп, выход, сбой) уходит админам
+бота в Telegram одним сообщением в конце такта — после ордеров и записи учёта, чтобы сеть
+Telegram не задерживала торговлю. Нет токена или списка админов — скрипт молча работает без них.
 """
 from __future__ import annotations
 
@@ -82,9 +87,54 @@ def read_events() -> list[dict]:
     return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
 
 
+_OUTBOX: list[str] = []      # строки для Telegram, копятся за такт
+
+
+def _load_env() -> None:
+    try:
+        from dotenv import find_dotenv, load_dotenv
+        load_dotenv(os.environ.get("ENV_FILE") or find_dotenv(usecwd=True))
+    except ImportError:                                 # pragma: no cover
+        pass
+
+
+def send_telegram(text: str) -> int:
+    """Сообщение админам бота прямым запросом к Bot API, без aiogram (тот же путь, что у
+    scripts/youtube_token_watch.py). -> скольким доставлено. Сбой сети такт не роняет."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    ids = [x.strip() for x in os.environ.get("TELEGRAM_ADMIN_IDS", "").split(",") if x.strip()]
+    if not token or not ids:
+        return 0
+    import urllib.parse
+    import urllib.request
+    ok = 0
+    for uid in ids:
+        data = urllib.parse.urlencode({"chat_id": uid, "text": text[:4096]}).encode()
+        try:
+            urllib.request.urlopen(                     # noqa: S310
+                f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=10).read()
+            ok += 1
+        except Exception as e:                          # noqa: BLE001
+            print(f"telegram: не ушло ({type(e).__name__})", flush=True)   # без текста: в нём адрес
+    return ok
+
+
+def flush_outbox() -> None:
+    if _OUTBOX:
+        text = "\n".join(_OUTBOX)
+        _OUTBOX.clear()
+        send_telegram("📉 Демо-шорт по делистингам (BingX, VST)\n" + text)
+
+
+def _safe(text: str) -> str:
+    """Текст ошибки для уведомления: без адресов запросов (в них параметры подписи)."""
+    return re.sub(r"https?://\S+", "<адрес>", text)[:140]
+
+
 def log(row: dict, text: str) -> None:
     line = f"{iso(now_ms())} {row.get('token', '?')}: {text}"
     print(line, flush=True)
+    _OUTBOX.append(f"{row.get('token', '?')}: {text}")
     with open(L.root() / "demo_log.jsonl", "a") as f:
         f.write(json.dumps({"t": iso(now_ms()), "ann": row.get("ann"), "token": row.get("token"),
                             "state": row.get("state"), "text": text}, ensure_ascii=False) + "\n")
@@ -101,11 +151,7 @@ def assert_sandbox(ex) -> None:
 
 def exchange():
     import ccxt
-    try:
-        from dotenv import find_dotenv, load_dotenv
-        load_dotenv(os.environ.get("ENV_FILE") or find_dotenv(usecwd=True))
-    except ImportError:                                 # pragma: no cover
-        pass
+    _load_env()
     ex = ccxt.bingx({
         "apiKey": os.environ.get("BINGX_API_KEY", ""),
         "secret": os.environ.get("BINGX_API_SECRET", ""),
@@ -371,6 +417,14 @@ def tick(ex_factory=None, sleep=time.sleep) -> dict:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return {}
+    _load_env()
+    try:
+        return _tick(ex_factory, sleep)
+    finally:
+        flush_outbox()                                  # после ордеров и записи учёта
+
+
+def _tick(ex_factory, sleep) -> dict:
     state = L.load()
     if register(state, read_events(), now_ms()):
         L.save(state)
@@ -410,6 +464,12 @@ def tick(ex_factory=None, sleep=time.sleep) -> dict:
         except Exception as e:                          # noqa: BLE001 — одна сделка не роняет остальные
             row["last_error"] = f"{iso(now_ms())} {type(e).__name__}: {str(e)[:160]}"
             print(f"{row.get('token')}: сбой шага — {row['last_error']}", flush=True)
+            if row.get("error_kind") != type(e).__name__:       # в Telegram — только первый раз
+                _OUTBOX.append(f"{row.get('token')}: сбой шага ({row['state']}) — "
+                               f"{type(e).__name__}: {_safe(str(e))}. Повторю на следующем такте.")
+            row["error_kind"] = type(e).__name__
+        else:
+            row.pop("error_kind", None)
         L.save(state)
     return state
 
@@ -493,6 +553,13 @@ def selftest(ex, symbol: str, notional: float = SELFTEST_VST) -> dict:
     return out
 
 
+def cmd_ping(_a) -> None:
+    _load_env()
+    n = send_telegram("🔔 Демо-шорт по делистингам: уведомления подключены.\n"
+                      "Сюда придут новое событие, вход, стоп и выход каждой сделки на демо BingX.")
+    print(f"доставлено админам: {n}")
+
+
 def cmd_selftest(a) -> None:
     for k, v in selftest(exchange(), a.symbol).items():
         print(f"{k}: {v}")
@@ -501,12 +568,12 @@ def cmd_selftest(a) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("tick", "status", "check"):
+    for name in ("tick", "status", "check", "ping"):
         sub.add_parser(name)
     st = sub.add_parser("selftest")
     st.add_argument("--symbol", default="DOGE/USDT:USDT")
     a = ap.parse_args()
-    {"tick": lambda _a: tick(), "status": cmd_status, "check": cmd_check,
+    {"tick": lambda _a: tick(), "status": cmd_status, "check": cmd_check, "ping": cmd_ping,
      "selftest": cmd_selftest}[a.cmd](a)
 
 
