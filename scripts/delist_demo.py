@@ -27,6 +27,10 @@ executor бота, поэтому:
 Файл DEMO_OFF в папке данных замера останавливает новые входы; открытые позиции скрипт
 продолжает вести до выхода.
 
+СТОРОЖ. Сборщик №30 — единственный источник событий. Если он не читал ленту дольше 30 минут,
+такт один раз пишет об этом в Telegram и ещё раз — когда сборщик ожил. Сам такт каждую минуту
+отмечает свой пульс в файле demo_heartbeat: за ним, в свою очередь, следит сборщик.
+
 УВЕДОМЛЕНИЯ. Каждый шаг сделки (новое событие, пропуск, вход, стоп, выход, сбой) уходит админам
 бота в Telegram одним сообщением в конце такта — после ордеров и записи учёта, чтобы сеть
 Telegram не задерживала торговлю. Нет токена или списка админов — скрипт молча работает без них.
@@ -50,6 +54,7 @@ HOUR_MS = 3_600_000
 GRACE_MS = 120_000          # опоздали ко входу больше чем на 2 минуты — событие пропускается
 AHEAD_MS = 75_000           # за столько до входа/выхода тик остаётся ждать точного времени
 CHECK_MS = 300_000          # открытую позицию сверяем с биржей раз в 5 минут
+STALE_MS = 30 * 60_000      # сборщик не читал ленту дольше — тревога (шесть пропущенных опросов)
 PREFIX = "rsiD"
 SELFTEST_VST = 10.0         # объём пробного круга
 DONE = ("closed", "skipped", "error")
@@ -380,6 +385,34 @@ def exit_by_time(ex, row: dict) -> None:
         finalize(ex, row, None, 0.0, "закрыта вне скрипта")
 
 
+# ───────────────────────── сторож ─────────────────────────
+
+def collector_age_ms() -> int | None:
+    """Сколько прошло с последнего удачного чтения ленты сборщиком №30. None — не читал ни разу."""
+    try:
+        last = json.loads((L.root() / "poll_state.json").read_text())["last_ok"]
+        return now_ms() - int(datetime.fromisoformat(last).timestamp() * 1000)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def watch_collector() -> None:
+    """Тревога один раз, когда сборщик замолчал, и одно сообщение, когда ожил. Флаг — файл
+    COLLECTOR_STALE: без него сообщение повторялось бы каждую минуту."""
+    flag = L.root() / "COLLECTOR_STALE"
+    age = collector_age_ms()
+    stale = age is None or age > STALE_MS
+    if stale and not flag.exists():
+        flag.write_text(iso(now_ms()))
+        how = "ни разу" if age is None else f"уже {age // 60_000} мин"
+        _OUTBOX.append(f"⚠️ Сборщик объявлений Binance не читал ленту {how}. Новые делистинги "
+                       f"не увидим ни на бумаге, ни на демо. Смотреть logs/delist_forward.log и "
+                       f"launchctl print gui/$(id -u)/com.rsirange.delist-forward")
+    elif not stale and flag.exists():
+        flag.unlink()
+        _OUTBOX.append("✅ Сборщик объявлений Binance снова читает ленту.")
+
+
 # ───────────────────────── такт ─────────────────────────
 
 def _wait_until(target_ms: int, sleep) -> None:
@@ -419,6 +452,8 @@ def tick(ex_factory=None, sleep=time.sleep) -> dict:
         return {}
     _load_env()
     try:
+        (L.root() / "demo_heartbeat").write_text(str(now_ms()))     # пульс: за ним следит сборщик
+        watch_collector()
         return _tick(ex_factory, sleep)
     finally:
         flush_outbox()                                  # после ордеров и записи учёта

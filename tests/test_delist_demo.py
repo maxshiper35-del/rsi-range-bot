@@ -18,6 +18,7 @@ T_IN = dd.t_in_ms(T_REL)
 DELIST = datetime.fromtimestamp((T_IN + 3 * 24 * H) / 1000, timezone.utc).strftime("%Y-%m-%d")
 T_OUT = dd.t_out_ms(DELIST)
 SYM = "EPIC/USDT:USDT"
+REAL_AGE = dd.collector_age_ms                          # до подмены в фикстуре
 
 
 class Clock:
@@ -112,6 +113,8 @@ def env(tmp_path, monkeypatch):
     clock.sent = []                                     # что ушло бы в Telegram
     dd._OUTBOX.clear()
     monkeypatch.setattr(dd, "send_telegram", lambda text: clock.sent.append(text) or 1)
+    clock.collector_age = 0                             # сборщик жив, если тест не скажет иначе
+    monkeypatch.setattr(dd, "collector_age_ms", lambda: clock.collector_age)
 
     def sleep(sec):
         clock.t += max(1, int(sec * 1000))
@@ -485,3 +488,43 @@ def test_send_telegram_needs_token_and_admins(monkeypatch):
     monkeypatch.setenv("TELEGRAM_ADMIN_IDS", "1, 2,3")
     assert real("привет") == 2 and len(calls) == 3      # сбой одного не мешает остальным
     assert calls[0][0] == "https://api.telegram.org/bott0ken/sendMessage"
+
+
+def test_watchdog_alerts_once_when_collector_goes_silent(env):
+    clock, sleep = env
+    clock.collector_age = dd.STALE_MS - 1_000
+    run(FakeEx(), sleep)
+    assert clock.sent == []                             # 29 минут — ещё не тревога
+    clock.collector_age = 45 * 60_000
+    run(FakeEx(), sleep)
+    run(FakeEx(), sleep)                                # второй такт молчит: флаг уже стоит
+    assert len(clock.sent) == 1 and "не читал ленту уже 45 мин" in clock.sent[0]
+    assert (L.root() / "COLLECTOR_STALE").exists()
+    clock.collector_age = 60_000
+    run(FakeEx(), sleep)
+    assert len(clock.sent) == 2 and "снова читает ленту" in clock.sent[1]
+    assert not (L.root() / "COLLECTOR_STALE").exists()
+
+
+def test_watchdog_treats_missing_poll_state_as_silent(env):
+    clock, sleep = env
+    clock.collector_age = None                          # сборщик не читал ленту ни разу
+    run(FakeEx(), sleep)
+    assert len(clock.sent) == 1 and "ни разу" in clock.sent[0]
+
+
+def test_collector_age_reads_poll_state(env):
+    clock, _sleep = env
+    L.root().mkdir(parents=True, exist_ok=True)
+    assert REAL_AGE() is None
+    seen = datetime.fromtimestamp((clock.t - 40 * 60_000) / 1000, timezone.utc)
+    (L.root() / "poll_state.json").write_text(json.dumps({"last_ok": seen.isoformat()}))
+    assert REAL_AGE() == 40 * 60_000
+    (L.root() / "poll_state.json").write_text("{битый файл")
+    assert REAL_AGE() is None
+
+
+def test_tick_writes_heartbeat(env):
+    clock, sleep = env
+    run(FakeEx(), sleep)
+    assert int((L.root() / "demo_heartbeat").read_text()) == clock.t
