@@ -35,6 +35,17 @@ from scripts import measure_delist_short_1m as m
 BN, BY, BX = "https://fapi.binance.com", "https://api.bybit.com", "https://open-api.bingx.com"
 UA = {"User-Agent": "Mozilla/5.0"}
 FAST = pd.Timedelta(minutes=5)
+# Поправка 29.11: статья «увидена вживую», только если предыдущий удачный опрос был не раньше
+# чем за 15 минут (три интервала). Иначе сборщик стоял, и время обнаружения говорит о простое,
+# а не о ленте: такая статья не идёт ни в отставание ленты, ни в быстрый вариант.
+GAP = pd.Timedelta(minutes=15)
+
+
+def live(row: dict) -> bool:
+    """Статья или событие увидены при работающем сборщике. Записи без prev_poll — из времени
+    ручных запусков (до автозапуска 28.11.2026) — вживую не считаются."""
+    prev = row.get("prev_poll")
+    return bool(prev) and pd.Timestamp(row["first_seen"]) - pd.Timestamp(prev) <= GAP
 
 
 def froot() -> Path:
@@ -122,6 +133,8 @@ def cmd_poll(_a) -> None:
     arts = (get(d.CMS.format(page=1)).get("data") or {}).get("catalogs") or []
     arts = arts[0]["articles"] if arts else []
     seen_p = froot() / "seen.json"
+    state_p = froot() / "poll_state.json"
+    prev = json.loads(state_p.read_text()).get("last_ok") if state_p.exists() else None
     first_run = not seen_p.exists()
     seen = set(json.loads(seen_p.read_text())) if not first_run else set()
     new = [a for a in arts if a["code"] not in seen]
@@ -131,7 +144,7 @@ def cmd_poll(_a) -> None:
         if first_run:
             continue
         jl_add("articles.jsonl", dict(code=a["code"], title=a["title"], release=int(a["releaseDate"]),  # noqa: E501
-                                      first_seen=now.isoformat()))
+                                      first_seen=now.isoformat(), prev_poll=prev))
         pr = parse(a["title"])
         if not pr:
             continue
@@ -139,12 +152,13 @@ def cmd_poll(_a) -> None:
         for tk in pr[0]:
             s = next((x for x in (f"{tk}USDT", f"1000{tk}USDT") if x in perps), None)
             ev = dict(ann=a["code"], token=tk, sym=s, release=int(a["releaseDate"]),
-                      first_seen=now.isoformat(), delist=pr[1])
+                      first_seen=now.isoformat(), delist=pr[1], prev_poll=prev)
             jl_add("events.jsonl", ev)
             if s:
                 snapshot(ev, "обнаружение")
         print(f"{now:%Y-%m-%d %H:%M} новое объявление: {a['title'][:90]}", flush=True)
     seen_p.write_text(json.dumps(sorted(seen)))
+    state_p.write_text(json.dumps({"last_ok": now.isoformat()}))     # лента прочитана
     if first_run:
         print(f"{now:%Y-%m-%d %H:%M} первый запуск: в ленте {len(seen)} статей, события — только "
               f"новее", flush=True)
@@ -186,11 +200,14 @@ def cmd_report(_a) -> None:
     now = pd.Timestamp.now(tz="UTC")
     arts, evs = jl_read("articles.jsonl"), jl_read("events.jsonl")
     lag = [(pd.Timestamp(x["first_seen"]) - pd.Timestamp(x["release"], unit="ms", tz="UTC"))
-           .total_seconds() / 60 for x in arts]
+           .total_seconds() / 60 for x in arts if live(x)]
     print(f"новых статей с запуска: {len(arts)}; событий: {len(evs)}, с перпом: "
           f"{sum(1 for e in evs if e['sym'])}")
     if lag:
-        print(f"отставание ленты от публикации: медиана {np.median(lag):.0f} мин, макс {max(lag):.0f}")  # noqa: E501
+        print(f"отставание ленты от публикации: медиана {np.median(lag):.0f} мин, макс "
+              f"{max(lag):.0f} — по {len(lag)} статьям, увиденным при работающем сборщике")
+    if len(arts) > len(lag):
+        print(f"не в счёт отставания: {len(arts) - len(lag)} — сборщик в это время стоял")
     rows = []
     for e in evs:
         t0 = pd.Timestamp(e["release"], unit="ms", tz="UTC")
@@ -208,7 +225,8 @@ def cmd_report(_a) -> None:
         t_in = (t0 + d.DELAY).ceil("h")
         t_fast = (pd.Timestamp(e["first_seen"]) + FAST).ceil("min")
         main = m.short_1m(m1, fu, t_in, t_out, "high") if m.alive(m1, t_in) else None
-        fast = m.short_1m(m1, fu, t_fast, t_out, "high") if m.alive(m1, t_fast) else None
+        fast = (m.short_1m(m1, fu, t_fast, t_out, "high")
+                if live(e) and m.alive(m1, t_fast) else None)     # простой — быстрого варианта нет
         rows.append(dict(ann=e["ann"], token=e["token"], t_in=t_in,
                          net=main["net"] if main else math.nan, how=main["how"] if main else "-",
                          net_fast=fast["net"] if fast else math.nan))
@@ -225,7 +243,8 @@ def cmd_report(_a) -> None:
         lo, hi = d.cluster_ci(v, "net")
         print(f"главный вариант: n {len(v)}, net {v['net'].mean():+.2%} [90% ДИ {lo:+.2%}; {hi:+.2%}], "  # noqa: E501
               f"медиана {v['net'].median():+.2%}, худшая {v['net'].min():+.1%}; быстрый: "
-              f"{t['net_fast'].mean():+.2%}")
+              + (f"{t['net_fast'].mean():+.2%} (n {t['net_fast'].notna().sum()})"
+                 if t["net_fast"].notna().any() else "нет событий, увиденных вживую"))
         print("вывод — при 30 закрытых событиях или 2027-08-31" if len(v) < 30 else "30 событий: вывод")  # noqa: E501
 
 
