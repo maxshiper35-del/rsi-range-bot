@@ -109,6 +109,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_ROOT", str(tmp_path))
     clock = Clock(T_REL + 10 * 60_000)
     monkeypatch.setattr(dd, "now_ms", clock)
+    clock.sent = []                                     # что ушло бы в Telegram
+    dd._OUTBOX.clear()
+    monkeypatch.setattr(dd, "send_telegram", lambda text: clock.sent.append(text) or 1)
 
     def sleep(sec):
         clock.t += max(1, int(sec * 1000))
@@ -393,3 +396,92 @@ def test_tick_ignores_selftest_row(env):
                          "t_in": T_IN, "t_out": T_OUT, "token": "SELFTEST"}})
     state, made = run(FakeEx(), sleep)
     assert made == 0 and state["selftest"]["state"] == "entering"
+
+
+def test_notifies_each_step_once(env):
+    clock, sleep = env
+    add_event()
+    run(FakeEx(), sleep)                                # событие замечено
+    assert len(clock.sent) == 1 and "EPIC: новое событие" in clock.sent[0]
+    run(FakeEx(), sleep)                                # ждём — тишина
+    assert len(clock.sent) == 1
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    run(ex, sleep)                                      # вход
+    assert len(clock.sent) == 2 and "шорт 75" in clock.sent[1] and "стоп 2.6" in clock.sent[1]
+    clock.t = T_IN + dd.CHECK_MS + 1_000
+    run(ex, sleep)                                      # сверка без событий — тишина
+    assert len(clock.sent) == 2
+    ex.price = 1.5
+    clock.t = T_OUT
+    run(ex, sleep)                                      # выход
+    assert len(clock.sent) == 3
+    assert "закрыта (время)" in clock.sent[2] and "+24.90%" in clock.sent[2]
+
+
+def test_step_failure_is_reported_once_without_urls(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx()
+    run(ex, sleep)
+    clock.sent.clear()
+    clock.t = T_OUT
+
+    def boom(*a, **k):
+        raise TimeoutError("bingx GET https://open-api-vst.bingx.com/x?signature=abc123 timed out")
+
+    real, ex.fetch_positions = ex.fetch_positions, boom
+    run(ex, sleep)
+    clock.t = T_OUT + 60_000
+    run(ex, sleep)                                      # тот же сбой второй раз — молчим
+    assert len(clock.sent) == 1
+    assert "сбой шага" in clock.sent[0] and "signature" not in clock.sent[0]
+    ex.fetch_positions = real
+    clock.t = T_OUT + 120_000
+    run(ex, sleep)
+    assert len(clock.sent) == 2 and "закрыта" in clock.sent[1]
+
+
+def test_notifications_go_out_after_state_is_saved(env, monkeypatch):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    seen = []
+    monkeypatch.setattr(dd, "send_telegram",
+                        lambda text: seen.append(only(L.load())["state"]) or 1)
+    run(FakeEx(), sleep)
+    assert seen == ["open"]                             # к моменту отправки сделка уже в учёте
+
+
+def test_selftest_sends_nothing(env):
+    clock, _sleep = env
+    L.root().mkdir(parents=True, exist_ok=True)
+    dd.selftest(FakeEx(price=0.1, symbols=("DOGE/USDT:USDT",)), "DOGE/USDT:USDT")
+    dd.flush_outbox()
+    assert clock.sent == []
+
+
+def test_send_telegram_needs_token_and_admins(monkeypatch):
+    import urllib.request
+
+    calls = []
+
+    class Resp:
+        def read(self):
+            return b"{}"
+
+    def fake_urlopen(url, data=None, timeout=None):
+        calls.append((url, data))
+        if b"chat_id=2" in data:
+            raise OSError("сеть")
+        return Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    real = dd.send_telegram                             # здесь без подмены: настоящая функция
+    monkeypatch.delenv("TELEGRAM_ADMIN_IDS", raising=False)
+    assert real("привет") == 0 and calls == []          # без списка админов сеть не трогаем
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t0ken")
+    monkeypatch.setenv("TELEGRAM_ADMIN_IDS", "1, 2,3")
+    assert real("привет") == 2 and len(calls) == 3      # сбой одного не мешает остальным
+    assert calls[0][0] == "https://api.telegram.org/bott0ken/sendMessage"

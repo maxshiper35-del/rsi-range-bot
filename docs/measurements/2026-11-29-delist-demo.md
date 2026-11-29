@@ -61,3 +61,5 @@ executor; объём ниже минимума биржи; событие уви
 * **Тесты:** `tests/test_delist_demo.py`.
 * **launchd:** `com.rsirange.delist-demo`, копия плиста — `deploy/launchagents/`.
 * **Остановить входы:** `touch data/forward/delist/DEMO_OFF`. Открытые позиции скрипт доведёт до выхода.
+* **Уведомления:** каждый шаг сделки (новое событие, пропуск, вход, стоп, выход, первый сбой шага) уходит
+  админам бота в Telegram одним сообщением в конце такта. Проверка: `scripts.delist_demo ping`.
