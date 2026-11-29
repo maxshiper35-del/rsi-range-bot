@@ -39,6 +39,7 @@ FAST = pd.Timedelta(minutes=5)
 # чем за 15 минут (три интервала). Иначе сборщик стоял, и время обнаружения говорит о простое,
 # а не о ленте: такая статья не идёт ни в отставание ленты, ни в быстрый вариант.
 GAP = pd.Timedelta(minutes=15)
+DEMO_STALE = pd.Timedelta(minutes=15)       # демо-такт (раз в минуту) молчит дольше — тревога
 
 
 def live(row: dict) -> bool:
@@ -132,6 +133,12 @@ def cmd_poll(_a) -> None:
     now = pd.Timestamp.now(tz="UTC")
     arts = (get(d.CMS.format(page=1)).get("data") or {}).get("catalogs") or []
     arts = arts[0]["articles"] if arts else []
+    if not arts:
+        # На первой странице раздела всегда десятки статей. Пусто — значит формат ответа сменился
+        # или доступ закрыт: считать это «новостей нет» нельзя, иначе сборщик ослепнет молча.
+        # last_ok не обновляется, и сторож демо-такта через 30 минут поднимет тревогу.
+        print(f"{now:%Y-%m-%d %H:%M} лента Delisting пришла пустой — опрос не засчитан", flush=True)
+        raise SystemExit(1)
     seen_p = froot() / "seen.json"
     state_p = froot() / "poll_state.json"
     prev = json.loads(state_p.read_text()).get("last_ok") if state_p.exists() else None
@@ -162,11 +169,38 @@ def cmd_poll(_a) -> None:
     if first_run:
         print(f"{now:%Y-%m-%d %H:%M} первый запуск: в ленте {len(seen)} статей, события — только "
               f"новее", flush=True)
+    watch_demo(now)
     done = {(b["ann"], b["token"]) for b in jl_read("books.jsonl") if b["kind"] == "вход"}
     for ev in jl_read("events.jsonl"):
         t_in = (pd.Timestamp(ev["release"], unit="ms", tz="UTC") + d.DELAY).ceil("h")
         if ev["sym"] and (ev["ann"], ev["token"]) not in done and t_in <= now < t_in + FAST * 3:
             snapshot(ev, "вход")
+
+
+def watch_demo(now: pd.Timestamp) -> None:
+    """Демо-такт №30-Д (scripts/delist_demo.py) отмечает пульс раз в минуту. Замолчал дольше
+    15 минут — одно сообщение админам, ожил — ещё одно. Пульса нет вовсе — демо не ставили,
+    молчим. Сторож не должен ронять сборщик: любая его беда только печатается."""
+    try:
+        beat, flag = froot() / "demo_heartbeat", froot() / "DEMO_STALE"
+        if not beat.exists():
+            return
+        age = now - pd.Timestamp(int(beat.read_text()), unit="ms", tz="UTC")
+        from scripts import delist_demo as demo
+        if age > DEMO_STALE and not flag.exists():
+            flag.write_text(now.isoformat())
+            demo._load_env()
+            demo.send_telegram(f"⚠️ Демо-шорт по делистингам не работает уже "
+                               f"{int(age.total_seconds() // 60)} мин: сделки на демо BingX не "
+                               f"откроются и не закроются по времени. Смотреть "
+                               f"logs/delist_demo.log и launchctl print "
+                               f"gui/$(id -u)/com.rsirange.delist-demo")
+        elif age <= DEMO_STALE and flag.exists():
+            flag.unlink()
+            demo._load_env()
+            demo.send_telegram("✅ Демо-шорт по делистингам снова работает.")
+    except Exception as e:                              # noqa: BLE001
+        print(f"сторож демо: {type(e).__name__}: {str(e)[:120]}", flush=True)
 
 
 def klines_1m(sym: str, a: pd.Timestamp, b: pd.Timestamp) -> pd.DataFrame | None:

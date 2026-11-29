@@ -123,3 +123,48 @@ def test_report_fast_variant_only_for_live_events(tmp_path, monkeypatch, capsys)
     assert led.loc["EPIC", "net"] == 0.1 and led.loc["QUICK", "net"] == 0.1   # главный — у обоих
     assert led.loc["EPIC", "net_fast"] == 0.1 and pd.isna(led.loc["QUICK", "net_fast"])
     assert "быстрый: +10.00% (n 1)" in capsys.readouterr().out
+
+
+def test_empty_feed_is_a_failed_poll(collector):
+    old = ("a-old", "Notice of Removal of Spot Trading Pairs - 2027-01-10", _ms(_now()) - 10**9)
+    collector["feed"] = _feed(old)
+    f.cmd_poll(None)
+    before = (f.froot() / "poll_state.json").read_text()
+    collector["feed"] = {"data": {"catalogs": []}}      # формат сменился или доступ закрыт
+    with pytest.raises(SystemExit):
+        f.cmd_poll(None)
+    assert (f.froot() / "poll_state.json").read_text() == before     # опрос не засчитан
+    collector["feed"] = _feed()                          # раздел есть, статей нет — то же самое
+    with pytest.raises(SystemExit):
+        f.cmd_poll(None)
+
+
+def test_collector_watches_demo_heartbeat(tmp_path, monkeypatch):
+    from scripts import delist_demo as demo
+
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    sent = []
+    monkeypatch.setattr(demo, "send_telegram", lambda text: sent.append(text) or 1)
+    monkeypatch.setattr(demo, "_load_env", lambda: None)
+    now = _now()
+    f.watch_demo(now)
+    assert sent == []                                   # пульса нет — демо не ставили, молчим
+    beat = f.froot() / "demo_heartbeat"
+    beat.write_text(str(_ms(now - pd.Timedelta(minutes=2))))
+    f.watch_demo(now)
+    assert sent == []                                   # пульс свежий
+    beat.write_text(str(_ms(now - pd.Timedelta(minutes=20))))
+    f.watch_demo(now)
+    f.watch_demo(now)                                   # повтор молчит: флаг стоит
+    assert len(sent) == 1 and "не работает уже 20 мин" in sent[0]
+    beat.write_text(str(_ms(now)))
+    f.watch_demo(now)
+    assert len(sent) == 2 and "снова работает" in sent[1]
+    assert not (f.froot() / "DEMO_STALE").exists()
+
+
+def test_watchdog_failure_does_not_break_collector(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    (f.froot() / "demo_heartbeat").write_text("не число")
+    f.watch_demo(_now())                                # не бросает
+    assert "сторож демо" in capsys.readouterr().out
