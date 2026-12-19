@@ -44,6 +44,9 @@ class FakeEx:
         self.trades: list = []
         self.fail_stop = False
         self.n = 0
+        self.raw_fills: list = []
+        self.raw_calls: list = []
+        self.raw_fail = False
 
     def market(self, s):
         return self.markets[s]
@@ -95,6 +98,18 @@ class FakeEx:
 
     def fetch_funding_history(self, symbol, since=None, limit=None):
         return []
+
+    def swapV2PrivateGetTradeAllFillOrders(self, params):       # noqa: N802 — имя как в ccxt
+        self.raw_calls.append(params)
+        if self.raw_fail:
+            raise TimeoutError("сеть")
+        return {"code": 0, "data": {"fill_orders": list(self.raw_fills)}}
+
+    def delist(self, symbol, fills):
+        """BingX снял перп: рынка в списке больше нет, позицию биржа закрыла сама."""
+        del self.markets[symbol]
+        self.pos[(symbol, "SHORT")] = 0.0
+        self.raw_fills = fills
 
     def trigger_stop(self, oid, px):
         """Стоп сработал как на BingX: ордер closed без цены, исполнение — отдельной сделкой."""
@@ -528,3 +543,66 @@ def test_tick_writes_heartbeat(env):
     clock, sleep = env
     run(FakeEx(), sleep)
     assert int((L.root() / "demo_heartbeat").read_text()) == clock.t
+
+
+def _settlement(px, qty=75.0, tm="2027-01-21T03:39:21.000Z"):
+    entry = {"filledTm": "2027-01-15T10:00:01.000Z", "side": "SELL", "positionSide": "SHORT",
+             "price": "2.0", "volume": str(qty), "commission": "-0.075"}
+    return [entry, {"filledTm": tm, "side": "BUY", "positionSide": "SHORT", "price": str(px),
+                    "volume": str(qty), "commission": "-0.04"}]
+
+
+def test_perp_delisted_on_bingx_is_settled_from_raw_fills(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    run(ex, sleep)
+    ex.delist(SYM, _settlement(0.9))                    # как MOVR: биржа закрыла шорт сама
+    sent = len(ex.sent)
+    clock.t = T_IN + dd.CHECK_MS + 1_000
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "closed" and row["how"] == "перп снят с BingX"
+    assert row["exit_px"] == 0.9 and row["gross"] == pytest.approx(0.55)
+    assert row["net"] == pytest.approx(0.55 - (0.075 + 0.04) / 150.0)
+    closed_at = datetime(2027, 1, 21, 3, 39, 21, tzinfo=timezone.utc)
+    assert row["exit_ts"] == int(closed_at.timestamp() * 1000)
+    assert ex.raw_calls[0]["symbol"] == "EPIC-USDT"
+    assert len(ex.sent) == sent and not ex.cancelled     # ни ордеров, ни снятий
+    assert "перп снят с BingX" in clock.sent[-1] and L.open_positions() == []
+
+
+def test_delisted_perp_waits_for_exchange_answer(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    run(ex, sleep)
+    ex.delist(SYM, _settlement(0.9))
+    ex.raw_fail = True
+    clock.t = T_IN + dd.CHECK_MS + 1_000
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "open" and "TimeoutError" in row["last_error"]   # итог без цены не пишем
+    ex.raw_fail = False
+    clock.t += dd.CHECK_MS + 1_000
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "closed" and row["exit_px"] == 0.9 and "last_error" not in row
+
+
+def test_delisted_perp_at_exit_time_sends_no_orders(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    run(ex, sleep)
+    ex.delist(SYM, _settlement(2.1))
+    sent = len(ex.sent)
+    clock.t = T_OUT
+    row = only(run(ex, sleep)[0])
+    assert row["how"] == "перп снят с BingX" and row["gross"] == pytest.approx(-0.05)
+    assert len(ex.sent) == sent
+
+
+def test_market_id():
+    assert dd.market_id("MOVR/USDT:USDT") == "MOVR-USDT"
+    assert dd.market_id("1000PEPE/USDT:USDT") == "1000PEPE-USDT"
