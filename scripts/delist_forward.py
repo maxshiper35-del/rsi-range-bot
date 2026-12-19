@@ -203,6 +203,27 @@ def watch_demo(now: pd.Timestamp) -> None:
         print(f"сторож демо: {type(e).__name__}: {str(e)[:120]}", flush=True)
 
 
+def late_sym(e: dict, t0: pd.Timestamp) -> str | None:
+    """Перп для события, увиденного после простоя сборщика (поправка 20.12).
+
+    Сборщик пишет перп «в момент обнаружения». Если статью увидели с опозданием, перпа к этому
+    времени может уже не быть (PNUT: публикация 15.12, сборщик ожил 17.12), и событие молча
+    выпадало из главного варианта. Раздел 4 регистрации требует считать пропущенную статью
+    по времени публикации — поэтому перп ищем по свечам в час входа: X или 1000X с оборотом.
+    Событие, увиденное вживую без перпа, событием правила не было и не становится."""
+    if live(e):
+        return None
+    t_in = (t0 + d.DELAY).ceil("h")
+    for cand in (f"{e['token']}USDT", f"1000{e['token']}USDT"):
+        try:
+            k = klines_1m(cand, t_in - pd.Timedelta(hours=1), t_in)
+        except RuntimeError:
+            continue
+        if k is not None and float(k["vol"].sum()) > 0:
+            return cand
+    return None
+
+
 def klines_1m(sym: str, a: pd.Timestamp, b: pd.Timestamp) -> pd.DataFrame | None:
     rows, t0 = [], int(a.timestamp() * 1000)
     end = int(b.timestamp() * 1000)
@@ -246,11 +267,17 @@ def cmd_report(_a) -> None:
     for e in evs:
         t0 = pd.Timestamp(e["release"], unit="ms", tz="UTC")
         t_out = pd.Timestamp(e["delist"], tz="UTC")
-        if not e["sym"] or t_out > now:
+        if t_out > now:
             continue
+        sym = e["sym"] or late_sym(e, t0)
+        if not sym:
+            continue
+        if not e["sym"]:
+            print(f"  {e['token']}: перп {sym} найден по свечам в час входа — событие увидено "
+                  f"после простоя сборщика")
         try:
-            m1 = klines_1m(e["sym"], t0 - pd.Timedelta(hours=26), t_out)
-            fu = funding(e["sym"], t0, t_out)
+            m1 = klines_1m(sym, t0 - pd.Timedelta(hours=26), t_out)
+            fu = funding(sym, t0, t_out)
         except RuntimeError as err:                     # символ уже снят с API — свечей не взять
             print(f"  {e['token']}: нет данных API ({err})")
             continue

@@ -168,3 +168,53 @@ def test_watchdog_failure_does_not_break_collector(tmp_path, monkeypatch, capsys
     (f.froot() / "demo_heartbeat").write_text("не число")
     f.watch_demo(_now())                                # не бросает
     assert "сторож демо" in capsys.readouterr().out
+
+
+def _bars(vol):
+    idx = pd.date_range("2026-10-15T09:00:00+00:00", periods=60, freq="min")
+    return pd.DataFrame({"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "vol": vol}, index=idx)
+
+
+def test_late_sym_finds_perp_by_candles(monkeypatch):
+    t0 = pd.Timestamp("2026-10-15T08:30:00+00:00")
+    late = {"token": "PNUT", "sym": None, "first_seen": "2026-10-17T19:47:00+00:00",
+            "prev_poll": "2026-10-15T03:48:00+00:00"}
+    asked = []
+
+    def klines(sym, a, b):
+        asked.append(sym)
+        if sym == "PNUTUSDT":
+            raise RuntimeError("HTTP 400")              # такого перпа нет
+        return _bars(5.0)
+
+    monkeypatch.setattr(f, "klines_1m", klines)
+    assert f.late_sym(late, t0) == "1000PNUTUSDT" and asked == ["PNUTUSDT", "1000PNUTUSDT"]
+    monkeypatch.setattr(f, "klines_1m", lambda sym, a, b: _bars(0.0))
+    assert f.late_sym(late, t0) is None                 # свечи есть, оборота нет — перп мёртв
+    live = {**late, "first_seen": "2026-10-15T08:33:00+00:00",
+            "prev_poll": "2026-10-15T08:28:00+00:00"}
+    asked.clear()
+    monkeypatch.setattr(f, "klines_1m", klines)
+    assert f.late_sym(live, t0) is None and asked == []  # увидено вживую без перпа — не событие
+
+
+def test_report_counts_event_missed_during_downtime(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    t0 = pd.Timestamp("2026-10-15T08:30:00+00:00")
+    base = {"sym": None, "release": _ms(t0), "delist": "2026-10-16"}
+    f.jl_add("events.jsonl", {**base, "ann": "A", "token": "PNUT",        # сборщик стоял
+                              "first_seen": "2026-10-17T19:47:00+00:00",
+                              "prev_poll": "2026-10-15T03:48:00+00:00"})
+    f.jl_add("events.jsonl", {**base, "ann": "B", "token": "GLMR",        # вживую, перпа не было
+                              "first_seen": "2026-10-15T08:33:00+00:00",
+                              "prev_poll": "2026-10-15T08:28:00+00:00"})
+    monkeypatch.setattr(f, "klines_1m", lambda sym, a, b: _bars(5.0))
+    monkeypatch.setattr(f, "funding", lambda sym, a, b: pd.Series(dtype=float))
+    monkeypatch.setattr(f.m, "alive", lambda m1, t: True)
+    monkeypatch.setattr(f.m, "short_1m", lambda *a: {"net": 0.06, "how": "время"})
+    monkeypatch.setattr(f.d, "cluster_ci", lambda v, col: (0.0, 0.1))
+    f.cmd_report(None)
+    led = pd.read_pickle(f.froot() / "ledger.pkl")
+    assert list(led["token"]) == ["PNUT"] and led["net"].iloc[0] == 0.06
+    assert pd.isna(led["net_fast"].iloc[0])             # простой — быстрого варианта нет
+    assert "найден по свечам" in capsys.readouterr().out

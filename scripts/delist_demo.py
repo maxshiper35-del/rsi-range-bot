@@ -278,7 +278,47 @@ def _funding(ex, row: dict) -> float | None:
 
 # ───────────────────────── шаги сделки ─────────────────────────
 
-def finalize(ex, row: dict, exit_px: float | None, exit_fee: float, how: str) -> None:
+def market_id(symbol: str) -> str:
+    """Имя рынка на самой бирже: MOVR/USDT:USDT -> MOVR-USDT."""
+    return symbol.split(":")[0].replace("/", "-")
+
+
+def _raw_exit(ex, row: dict) -> tuple[float | None, float, int | None]:
+    """Закрывающие сделки по рынку, которого ccxt уже не знает: BingX снял перп, но историю
+    сделок по сырому имени отдаёт. -> (средняя цена выхода, комиссия, время). Сбой запроса
+    поднимается наверх: такт повторит, а не запишет сделку без цены."""
+    since = int(row.get("entry_ts") or row["t_in"]) - 60_000
+    res = ex.swapV2PrivateGetTradeAllFillOrders({
+        "symbol": market_id(row["symbol"]), "startTs": since, "endTs": now_ms(),
+        "tradingUnit": "COIN"})
+    fills = [f for f in ((res.get("data") or {}).get("fill_orders") or [])
+             if f.get("side") == "BUY" and f.get("positionSide") == "SHORT"]
+    vol = sum(float(f.get("volume") or 0.0) for f in fills)
+    if vol <= 0:
+        return None, 0.0, None
+    px = sum(float(f["price"]) * float(f["volume"]) for f in fills) / vol
+    fee = sum(abs(float(f.get("commission") or 0.0)) for f in fills)
+    try:
+        last = max(f["filledTm"] for f in fills).replace("Z", "+00:00")
+        ts = int(datetime.fromisoformat(last).timestamp() * 1000)
+    except (KeyError, ValueError, TypeError):
+        ts = None
+    return px, fee, ts
+
+
+def settle_delisted(ex, row: dict) -> None:
+    """Перп снят с BingX раньше нашего выхода (HEI — через 2 часа после входа, MOVR — через
+    6 суток): биржа сама закрыла позицию и сняла стоп. Ордеров не шлём — записываем итог."""
+    px, fee, ts = _raw_exit(ex, row)
+    finalize(ex, row, px, fee, "перп снят с BingX", exit_ts=ts)
+
+
+def gone(ex, row: dict) -> bool:
+    return row["symbol"] not in ex.markets
+
+
+def finalize(ex, row: dict, exit_px: float | None, exit_fee: float, how: str,
+             exit_ts: int | None = None) -> None:
     if exit_px is None:
         exit_px, fee_tr = _exit_from_trades(ex, row)
         exit_fee = exit_fee or fee_tr
@@ -288,8 +328,9 @@ def finalize(ex, row: dict, exit_px: float | None, exit_fee: float, how: str) ->
     funding = _funding(ex, row)
     if exit_px is None and how == "стоп":
         exit_px, row["exit_px_assumed"] = float(row["stop_px"]), True   # биржа цену не отдала
-    row.update(state="closed", how=how, exit_px=exit_px, exit_ts=now_ms(), fees_vst=fees,
-               funding_vst=funding)
+    row.update(state="closed", how=how, exit_px=exit_px, exit_ts=exit_ts or now_ms(),
+               fees_vst=fees, funding_vst=funding)
+    row.pop("last_error", None)
     if exit_px is not None:
         gross = (entry - float(exit_px)) / entry
         row["gross"] = gross
@@ -347,6 +388,8 @@ def protect(ex, row: dict) -> None:
 
 def recover_entering(ex, row: dict) -> None:
     """Тик оборвался между записью учёта и ответом биржи: открыта ли позиция на самом деле?"""
+    if gone(ex, row):
+        return settle_delisted(ex, row)
     if short_qty(ex, row["symbol"]) >= float(row["qty"]) * 0.98:
         pos = next((p for p in ex.fetch_positions([row["symbol"]])
                     if (p.get("side") or "").upper() == "SHORT"), {})
@@ -359,6 +402,8 @@ def recover_entering(ex, row: dict) -> None:
 
 
 def check_open(ex, row: dict) -> None:
+    if gone(ex, row):
+        return settle_delisted(ex, row)
     status, stop = _status(ex, row.get("stop_id"), row["symbol"])
     pos = short_qty(ex, row["symbol"])
     if status == "closed":
@@ -374,6 +419,8 @@ def check_open(ex, row: dict) -> None:
 
 
 def exit_by_time(ex, row: dict) -> None:
+    if gone(ex, row):
+        return settle_delisted(ex, row)
     status, stop = _status(ex, row.get("stop_id"), row["symbol"])
     if status == "closed":
         return finalize(ex, row, stop.get("average"), _fee(stop), "стоп")
