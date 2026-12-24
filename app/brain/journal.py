@@ -11,6 +11,7 @@ import json
 from datetime import timedelta
 
 from app import clock, db
+from app.brain import costs
 from app.core.signal_engine import Side, Signal
 
 _TP_COLS = ("tp1", "tp2", "tp3")
@@ -272,7 +273,7 @@ def record_shadow(signal: Signal, reason: str = "setup_off") -> int:
 
 def shadow_stats(since_iso: str | None = None, reason: str = "setup_off") -> dict:
     """Итоги теневой когорты: закрытые исходы по тегу/ТФ. -> {(tag, tf): {n, sum, exp, wins}}"""
-    q = ("SELECT s.timeframe, s.snapshot_json, s.result_r FROM signals s "
+    q = ("SELECT s.timeframe, s.snapshot_json, s.net_r AS result_r FROM signals s "
          "WHERE s.status='rejected' AND s.result_r IS NOT NULL "
          "AND s.snapshot_json LIKE ?")
     args: tuple = (f'%"shadow": "{reason}"%',)
@@ -990,6 +991,7 @@ def update_outcomes_from_bars(bars_by_symbol: dict) -> list:
                  exit_price, r_val, now),                # цена выхода — полный аудит-след
             )
         closed.append({**base, "status": status, "result_r": r_val, "exit_price": exit_price,
+                       "net_r": costs.net_r(r_val, row["entry"], row["stop"], status),
                        "closed_at": exit_dt or now,
                        "price_move_pct": _price_move_pct(row["side"], row["entry"], exit_price)})
     return closed
@@ -1015,11 +1017,11 @@ def cohort_stats() -> dict:
     # членство в когорте — по факту РЕШЕНИЯ ОПЕРАТОРА (событию), а не по статусу:
     # сигналы record_signal (авто-режим) в эксперимент не входят.
     confirmed = db.query(
-        "SELECT s.result_r FROM signals s "
+        "SELECT s.net_r AS result_r FROM signals s "
         "WHERE s.result_r IS NOT NULL AND EXISTS (SELECT 1 FROM signal_events e "
         "WHERE e.signal_id = s.id AND e.event = 'confirmed')")
     rejected = db.query(
-        "SELECT s.result_r FROM signals s "
+        "SELECT s.net_r AS result_r FROM signals s "
         "WHERE s.result_r IS NOT NULL AND EXISTS (SELECT 1 FROM signal_events e "
         "WHERE e.signal_id = s.id AND e.event = 'rejected')")
     pending = db.query_one(
@@ -1050,13 +1052,14 @@ def _split_moves(rows) -> tuple[list[float], list[float]]:
 
 
 def stats() -> dict:
-    """Публичные агрегаты для /stats: winrate, expectancy(R), суммарный PnL(R), счётчики,
+    """Публичные агрегаты для /stats: winrate, expectancy(R), суммарный PnL(R), счётчики —
+    ПОСЛЕ КОМИССИЙ (колонка net_r, миграция 035; с 25.12.2026 так во всех агрегатах ниже),
     плюс ЧИСТОЕ движение цены (без плеча): средний ход в тейках и в стопах и суммарный % —
     чтобы R-результат читался и в процентах рынка («+1R ≈ +N% хода»)."""
     # только реально закрытые активные сделки; candidate/rejected (теневые) — не публичная стата
     rows = db.query(
-        "SELECT side, entry, stop, tp1, tp2, tp3, status, result_r, exit_price FROM signals "
-        "WHERE status IN ('tp1','tp2','tp3','stopped') AND result_r IS NOT NULL")
+        "SELECT side, entry, stop, tp1, tp2, tp3, status, net_r AS result_r, exit_price "
+        "FROM signals WHERE status IN ('tp1','tp2','tp3','stopped') AND result_r IS NOT NULL")
     rs = [r["result_r"] for r in rows]
     n = len(rs)
     wins = [r for r in rs if r > 0]
@@ -1083,7 +1086,7 @@ def stats_since_created(start_iso: str) -> dict:
     легаси-бэклог доносится по старым правилам и не должен смешиваться с оценкой нового
     кода. Скоуп по created_at, не closed_at — важно, КОГДА сигнал родился."""
     rows = list(db.query(
-        "SELECT side, entry, stop, tp1, tp2, tp3, status, result_r, exit_price "
+        "SELECT side, entry, stop, tp1, tp2, tp3, status, net_r AS result_r, exit_price "
         "FROM signals WHERE status IN ('tp1','tp2','tp3','stopped') "
         "AND result_r IS NOT NULL AND created_at >= ?", (start_iso,)))
     rs = [r["result_r"] for r in rows]
@@ -1106,7 +1109,7 @@ def recent_streak(n: int = 10) -> dict:
     соц-пруфа под постами результата. Только реальные R-исходы (expired без R не в счёт).
     -> {n, sum_r, wins} (n — фактическое число, может быть меньше запрошенного)."""
     rows = db.query(
-        "SELECT result_r FROM signals WHERE status IN ('tp1','tp2','tp3','stopped') "
+        "SELECT net_r AS result_r FROM signals WHERE status IN ('tp1','tp2','tp3','stopped') "
         "AND result_r IS NOT NULL ORDER BY closed_at DESC LIMIT ?", (n,))
     rs = [r["result_r"] for r in rows]
     return {"n": len(rs), "sum_r": round(sum(rs), 2), "wins": sum(1 for r in rs if r > 0)}
@@ -1118,7 +1121,7 @@ def stats_for_period(start_iso: str, end_iso: str) -> dict:
     отдаёт outcomes — хронологический список True/False (win/loss) для юнит-чарта.
     Даты/окно определяет вызывающий код (bot.py), не эта функция — она не читает часы."""
     rows = list(db.query(
-        "SELECT side, entry, stop, tp1, tp2, tp3, status, result_r, exit_price "
+        "SELECT side, entry, stop, tp1, tp2, tp3, status, net_r AS result_r, exit_price "
         "FROM signals WHERE status IN ('tp1','tp2','tp3','stopped','expired') "
         "AND result_r IS NOT NULL AND closed_at >= ? AND closed_at < ? ORDER BY closed_at",
         (start_iso, end_iso)))
@@ -1143,7 +1146,7 @@ def trades_for_period(start_iso: str, end_iso: str) -> list[dict]:
     """Закрытые сделки периода — ТОТ ЖЕ отбор и порядок, что stats_for_period (видео-итог
     недели и карточка недели показывают одни и те же цифры). Без уровней и сетапов."""
     return [dict(r) for r in db.query(
-        "SELECT id, symbol, side, timeframe, closed_at, result_r "
+        "SELECT id, symbol, side, timeframe, closed_at, net_r AS result_r "
         "FROM signals WHERE status IN ('tp1','tp2','tp3','stopped','expired') "
         "AND result_r IS NOT NULL AND closed_at >= ? AND closed_at < ? ORDER BY closed_at",
         (start_iso, end_iso))]
@@ -1170,7 +1173,8 @@ def equity_series() -> list:
     """Хронологический список result_r закрытых сделок (по closed_at) — для эквити-кривой
     дашборда. Тот же фильтр, что stats(): суммы совпадут с total_r до копейки."""
     rows = db.query(
-        "SELECT result_r FROM signals WHERE status IN ('tp1','tp2','tp3','stopped','expired') "
+        "SELECT net_r AS result_r FROM signals "
+        "WHERE status IN ('tp1','tp2','tp3','stopped','expired') "
         "AND result_r IS NOT NULL ORDER BY closed_at")
     return [r["result_r"] for r in rows]
 
@@ -1178,7 +1182,7 @@ def equity_series() -> list:
 def stats_by_symbol() -> dict:
     """Разбивка публичной статистики по символам — для живого табло в канале."""
     rows = db.query(
-        "SELECT symbol, result_r FROM signals "
+        "SELECT symbol, net_r AS result_r FROM signals "
         "WHERE status IN ('tp1','tp2','tp3','stopped','expired') AND result_r IS NOT NULL")
     by_symbol: dict = {}
     for r in rows:
@@ -1207,7 +1211,7 @@ def stats_by_setup(since_created: str | None = None) -> dict:
     since_created — только сигналы, созданные с этой даты (эпоха нового кода).
     """
     rows = db.query(
-        "SELECT snapshot_json, result_r FROM signals WHERE status IN "
+        "SELECT snapshot_json, net_r AS result_r FROM signals WHERE status IN "
         "('tp1','tp2','tp3','stopped','expired') AND result_r IS NOT NULL "
         "AND created_at >= ?", (since_created or "",))
     by_setup: dict = {}
@@ -1304,7 +1308,7 @@ def signal_xray(sid: int) -> dict | None:
         "timeframe": row["timeframe"], "status": row["status"],
         "setup": snapshot.get("setup", "?"),
         "entry": entry, "stop": stop, "exit_price": row["exit_price"],
-        "result_r": row["result_r"], "confidence": row["confidence"],
+        "result_r": row["result_r"], "net_r": row["net_r"], "confidence": row["confidence"],
         "stop_pct": round(abs(entry - stop) / entry * 100, 2) if entry else None,
         "scores": snapshot.get("scores"),           # None у сигналов до 11.08.2026
         "swept": snapshot.get("swept"),
@@ -1324,7 +1328,7 @@ def kelly_stats(since_created: str | None = None) -> dict | None:
     у нас распределение R) — потому наружу идёт ПОЛУ-Келли и только как справка.
     None: мало сделок (<20), нет плюсов/минусов или f*<=0 — Келли на шуме
     опаснее его отсутствия."""
-    q = ("SELECT result_r FROM signals WHERE status IN ('tp1','tp2','tp3','stopped') "
+    q = ("SELECT net_r AS result_r FROM signals WHERE status IN ('tp1','tp2','tp3','stopped') "
          "AND result_r IS NOT NULL ")
     args: tuple = ()
     if since_created:
@@ -1348,12 +1352,12 @@ def kelly_stats(since_created: str | None = None) -> dict | None:
 
 
 def best_worst_closed(start_iso: str, end_iso: str) -> tuple[dict | None, dict | None]:
-    """Лучшая и худшая закрытые сделки периода (по result_r) — «разбор недели».
+    """Лучшая и худшая закрытые сделки периода (по net_r, после комиссий) — «разбор недели».
     (None, None) при пустом периоде; одна сделка -> она же лучшая, худшей нет."""
     rows = [dict(r) for r in db.query(
         "SELECT * FROM signals WHERE status IN ('tp1','tp2','tp3','stopped') "
         "AND result_r IS NOT NULL AND closed_at >= ? AND closed_at < ? "
-        "ORDER BY result_r DESC, id", (start_iso, end_iso))]
+        "ORDER BY net_r DESC, id", (start_iso, end_iso))]
     if not rows:
         return None, None
     best = rows[0]

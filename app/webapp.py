@@ -152,7 +152,7 @@ def _last_prices(symbols: list[str]) -> dict[str, float]:
 def _equity(since_created: str | None = None) -> list:
     """[{t: closed_at, r: кумулятивный R}] в порядке закрытий — тот же фильтр, что
     journal.stats(): последняя точка совпадает с total_r до копейки."""
-    q = ("SELECT closed_at, result_r FROM signals WHERE status IN "
+    q = ("SELECT closed_at, net_r AS result_r FROM signals WHERE status IN "
          "('tp1','tp2','tp3','stopped','expired') AND result_r IS NOT NULL ")
     args: tuple = ()
     if since_created:
@@ -280,10 +280,11 @@ _CLOSED = "status IN ('tp1','tp2','tp3','stopped','expired') AND result_r IS NOT
 
 
 def _r_series(since_created: str | None = None) -> tuple[list, list, list]:
-    """(result_r, дистанция стопа в % от входа, часы в позиции) в порядке закрытий —
-    сырьё симулятора депозита: сложный процент, требуемое плечо (риск% ÷ ход до
-    стопа%) и ИЗДЕРЖКИ (комиссии+слип в R = стоимость%/ход до стопа%, фандинг по
-    часам удержания) считаются на клиенте по той же модели, что в бэктесте."""
+    """(result_r — ДО комиссий, дистанция стопа в % от входа, часы в позиции) в порядке
+    закрытий — сырьё симулятора депозита. Сложный процент, требуемое плечо (риск% ÷ ход до
+    стопа%) и ИЗДЕРЖКИ (комиссии+слип в R = стоимость%/ход до стопа%, фандинг по часам
+    удержания) считает клиент по той же модели, что в бэктесте: net_r здесь вычел бы
+    комиссию дважды."""
     from datetime import datetime
 
     q = f"SELECT result_r, entry, stop, filled_at, closed_at FROM signals WHERE {_CLOSED} "
@@ -333,7 +334,8 @@ def _last_closed_public(limit: int = 30) -> list:
              "tf": r["timeframe"], "r": r["result_r"], "d": (r["closed_at"] or "")[5:10],
              "st": r["status"]}
             for r in db.query(
-                f"SELECT id, symbol, side, timeframe, status, result_r, closed_at FROM signals "
+                f"SELECT id, symbol, side, timeframe, status, net_r AS result_r, closed_at "
+                f"FROM signals "
                 f"WHERE {_CLOSED} ORDER BY closed_at DESC LIMIT ?", (limit,))]
 
 
@@ -343,7 +345,7 @@ def _my_stats(tg_id: int) -> dict:
     from app.delivery import payments
     out = payments.taken_stats(tg_id)
     rows = list(db.query(
-        "SELECT s.result_r, s.closed_at FROM user_taken ut "
+        "SELECT s.net_r AS result_r, s.closed_at FROM user_taken ut "
         "JOIN signals s ON s.id = ut.signal_id "
         "WHERE ut.tg_id=? AND s.result_r IS NOT NULL AND s.status IN "
         "('tp1','tp2','tp3','stopped','expired') ORDER BY s.closed_at", (tg_id,)))
@@ -354,7 +356,7 @@ def _my_stats(tg_id: int) -> dict:
             eq.append({"t": (r["closed_at"] or "")[:10], "r": round(cum, 2)})
         out["eq"] = eq
         strat = db.query_one(
-            f"SELECT COALESCE(SUM(result_r), 0) AS s, COUNT(*) AS n FROM signals "
+            f"SELECT COALESCE(SUM(net_r), 0) AS s, COUNT(*) AS n FROM signals "
             f"WHERE {_CLOSED} AND closed_at >= ?", (rows[0]["closed_at"],))
         if strat:
             out["strat_r"] = round(float(strat["s"]), 2)
@@ -367,7 +369,7 @@ def _symbols_best_worst(limit: int = 4) -> dict:
     из одних плюсов (честность бренда). Символы закрытых и так публичны в CSV."""
     rows = [{"s": r["symbol"].split("/")[0], "n": r["n"], "r": round(float(r["sr"]), 2)}
             for r in db.query(
-                f"SELECT symbol, COUNT(*) AS n, SUM(result_r) AS sr FROM signals "
+                f"SELECT symbol, COUNT(*) AS n, SUM(net_r) AS sr FROM signals "
                 f"WHERE {_CLOSED} GROUP BY symbol")]
     rows.sort(key=lambda x: x["r"], reverse=True)
     n = len(rows)
@@ -386,10 +388,10 @@ def _recent_closed(tg_id: int, limit: int = 15) -> list:
     (ревью 13.08 — «невидимая и неснимаемая»). Результаты закрытых и так публичны
     (/trackrecord CSV) — уровни и сетапы сюда не кладём всё равно."""
     rows = {r["id"]: r for r in db.query(
-        f"SELECT id, symbol, side, timeframe, result_r, closed_at FROM signals "
+        f"SELECT id, symbol, side, timeframe, net_r AS result_r, closed_at FROM signals "
         f"WHERE {_CLOSED} ORDER BY closed_at DESC LIMIT ?", (limit,))}
     for r in db.query(
-            f"SELECT s.id, s.symbol, s.side, s.timeframe, s.result_r, s.closed_at "
+            f"SELECT s.id, s.symbol, s.side, s.timeframe, s.net_r AS result_r, s.closed_at "
             f"FROM user_taken ut JOIN signals s ON s.id = ut.signal_id "
             f"WHERE ut.tg_id=? AND {_CLOSED}", (tg_id,)):
         rows.setdefault(r["id"], r)
@@ -402,7 +404,7 @@ def _recent_closed(tg_id: int, limit: int = 15) -> list:
 def _splits(since_created: str | None = None) -> dict:
     """Разбивка закрытых по стороне и ТФ ({n, r, w}). Сторона и ТФ публичны (CSV
     /trackrecord), таксономии сетапов здесь нет."""
-    q = f"SELECT side, timeframe, result_r FROM signals WHERE {_CLOSED} "
+    q = f"SELECT side, timeframe, net_r AS result_r FROM signals WHERE {_CLOSED} "
     args: tuple = ()
     if since_created:
         q += "AND created_at >= ?"
@@ -425,7 +427,7 @@ def _daily(since_created: str | None = None, days: int = 371) -> list:
     """Итог закрытых по дням (календарь-тепловая карта) за последний год."""
     from datetime import timedelta
     cutoff = (clock.utcnow() - timedelta(days=days)).isoformat()
-    q = (f"SELECT substr(closed_at, 1, 10) AS d, COUNT(*) AS n, SUM(result_r) AS r "
+    q = (f"SELECT substr(closed_at, 1, 10) AS d, COUNT(*) AS n, SUM(net_r) AS r "
          f"FROM signals WHERE {_CLOSED} AND closed_at >= ? ")
     args: tuple = (cutoff,)
     if since_created:
@@ -436,7 +438,7 @@ def _daily(since_created: str | None = None, days: int = 371) -> list:
 
 
 _TRADE_FILTERS = {"side": {"long": "side='LONG'", "short": "side='SHORT'"},
-                  "res": {"win": "result_r > 0", "loss": "result_r <= 0"}}
+                  "res": {"win": "net_r > 0", "loss": "net_r <= 0"}}
 
 
 def _trades_page(offset: int, limit: int, side: str, tf: str, res: str, q: str) -> dict:
@@ -454,10 +456,10 @@ def _trades_page(offset: int, limit: int, side: str, tf: str, res: str, q: str) 
         where.append("symbol LIKE ?")
         args.append(q.upper() + "%")
     w = " AND ".join(where)
-    agg = db.query_one(f"SELECT COUNT(*) AS n, COALESCE(SUM(result_r), 0) AS s, "
-                       f"COALESCE(SUM(result_r > 0), 0) AS w FROM signals WHERE {w}", tuple(args))
+    agg = db.query_one(f"SELECT COUNT(*) AS n, COALESCE(SUM(net_r), 0) AS s, "
+                       f"COALESCE(SUM(net_r > 0), 0) AS w FROM signals WHERE {w}", tuple(args))
     rows = db.query(
-        f"SELECT id, symbol, side, timeframe, status, result_r, created_at, filled_at, "
+        f"SELECT id, symbol, side, timeframe, status, net_r AS result_r, created_at, filled_at, "
         f"closed_at FROM signals WHERE {w} ORDER BY closed_at DESC, id DESC LIMIT ? OFFSET ?",
         (*args, limit, offset))
     from datetime import datetime
@@ -1363,7 +1365,7 @@ def api_trade_chart() -> Response:
         "side": row["side"], "tf_signal": row["timeframe"], "tf": tf,
         "entry": row["entry"], "stop": row["stop"],
         "tps": [row[k] for k in ("tp1", "tp2", "tp3") if row[k]],
-        "exit_price": row["exit_price"], "result_r": row["result_r"],
+        "exit_price": row["exit_price"], "result_r": row["net_r"],   # после комиссий
         "status": row["status"], "filled_at": row["filled_at"],
         "closed_at": row["closed_at"], "created_at": row["created_at"],
         "open": is_open, "in_pos": bool(row["filled_at"]),

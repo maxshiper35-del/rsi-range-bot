@@ -82,7 +82,7 @@ def test_stats_for_period_scoped_by_closed_at(fresh_db):
     from app import clock
     wk = journal.stats_for_period("2025-01-01T00:00:00+00:00", clock.utcnow_iso())
     assert wk["trades"] == 1                      # только BTC — ETH вне окна
-    assert wk["total_r"] == 2.0
+    assert wk["total_r"] == 1.989                 # +2R минус комиссия 0.011R (стоп 10% от входа)
     assert wk["outcomes"] == [True]
 
 
@@ -117,8 +117,8 @@ def test_stats_by_symbol(fresh_db):
     journal.update_outcomes({"BTC/USDT:USDT": 79.0, "ETH/USDT:USDT": 211.0})  # tp / stop
     by_symbol = journal.stats_by_symbol()
     assert by_symbol["BTC/USDT:USDT"]["trades"] == 1
-    assert by_symbol["BTC/USDT:USDT"]["total_r"] == 2.0
-    assert by_symbol["ETH/USDT:USDT"]["total_r"] == -1.0
+    assert by_symbol["BTC/USDT:USDT"]["total_r"] == 1.989       # после комиссий: 0.011R
+    assert by_symbol["ETH/USDT:USDT"]["total_r"] == -1.022      # стоп 5% — комиссия 0.022R
     assert "SOL/USDT:USDT" not in by_symbol           # без сделок — не в разбивке
 
 
@@ -130,9 +130,9 @@ def test_stats_by_setup(fresh_db):
     journal.update_outcomes({"BTC/USDT:USDT": 79.0, "ETH/USDT:USDT": 211.0})  # tp / stop
     by_setup = journal.stats_by_setup()
     assert by_setup["6226"]["trades"] == 1
-    assert by_setup["6226"]["total_r"] == 2.0
+    assert by_setup["6226"]["total_r"] == 1.989
     assert by_setup["1:1"]["trades"] == 1
-    assert by_setup["1:1"]["total_r"] == -1.0
+    assert by_setup["1:1"]["total_r"] == -1.022
 
 
 def test_stats_by_setup_ltf_bb_ob_not_collapsed(fresh_db):
@@ -250,10 +250,10 @@ def test_cohort_stats_edge(fresh_db):
 
     cs = journal.cohort_stats()
     assert cs["confirmed"]["trades"] == 2
-    assert cs["confirmed"]["expectancy_r"] == 0.5       # (+2 - 1) / 2
+    assert cs["confirmed"]["expectancy_r"] == 0.4835    # (+1.989 − 1.022) / 2, после комиссий
     assert cs["rejected"]["trades"] == 1
-    assert cs["rejected"]["expectancy_r"] == 2.0
-    assert cs["edge_r"] == -1.5                         # оператор отклонил выигрышный
+    assert cs["rejected"]["expectancy_r"] == 2.0        # тень без времени входа — комиссии нет
+    assert cs["edge_r"] == -1.5165                       # оператор отклонил выигрышный
     assert cs["pending_candidates"] == 0
     assert cs["all"]["trades"] == 3
 
@@ -626,7 +626,7 @@ def test_stats_since_created_epoch_split(fresh_db):
     full = journal.stats()
     fresh = journal.stats_since_created("2026-01-15T00:00:00+00:00")
     assert full["trades"] == 2 and fresh["trades"] == 1
-    assert fresh["total_r"] == 2.0 and fresh["wins"] == 1
+    assert fresh["total_r"] == 1.978 and fresh["wins"] == 1
     by_setup_fresh = journal.stats_by_setup(since_created="2026-01-15T00:00:00+00:00")
     assert by_setup_fresh["6226"]["trades"] == 1
 
@@ -891,7 +891,7 @@ def test_stats_period_and_epoch_total_move_pct(fresh_db):
     # дайджест показывает недельный ход
     from app.delivery import templates
     txt = templates.render_weekly_digest("18–24.08", wk, journal.stats())
-    assert "Чистый ход сделок: <b>+4.0%</b>" in txt
+    assert "Ход цены по сделкам: <b>+4.0%</b> (без плеча и комиссий)" in txt
 
 
 def _ins_closed(db, sid, r, closed):
@@ -915,8 +915,9 @@ def test_kelly_stats_gates_and_math(fresh_db):
                     f"2026-08-{10 + i % 15:02d}T00:00:00+00:00")
     ks = journal.kelly_stats()
     assert ks is not None
-    assert ks["full"] == 25.0 and ks["half"] == 12.5
-    assert ks["wr"] == 50 and ks["b"] == 2.0 and ks["n"] == 24
+    # после комиссий 0.055R (стоп 2%): плюс 1.945, минус 1.055 -> b=1.84
+    assert ks["full"] == 22.9 and ks["half"] == 11.4
+    assert ks["wr"] == 50 and ks["b"] == 1.84 and ks["n"] == 24
     # отрицательный эдж: заменяем плюсы на мелкие -> f*<=0 -> None
     fresh_db.execute("UPDATE signals SET result_r=0.3 WHERE result_r=2.0")
     assert journal.kelly_stats() is None

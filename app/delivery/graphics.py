@@ -203,7 +203,7 @@ _BODY = Template("""
 <div class="canvas square"><div class="wrap">
   $head
   <div class="hero">
-    <div class="stat-label">Итог недели · по журналу, до комиссий</div>
+    <div class="stat-label">Итог недели · по журналу, после комиссий</div>
     <div class="stat-value $total_r_class$total_r_long">$total_r</div>
     <div class="stat-sub"><b>$closed_words</b> · $open ещё в работе</div>
   </div>
@@ -370,7 +370,7 @@ _MYCARD_BODY = Template("""
     <div class="rr-label">Мой результат · по отметкам сделок</div>
   </div>
   <div class="hero">
-    <div class="rr-label">Мой итог · R до комиссий</div>
+    <div class="rr-label">Мой итог · R после комиссий</div>
     <div class="num $num_class" style="font-size:${num_px}px">$total</div>
     <div class="sub"><b>$trades_words</b> · winrate $winrate</div>
     <div class="row">$squares</div>
@@ -916,13 +916,13 @@ _DASH_DOC = Template("""<!DOCTYPE html><html lang="ru"><head><meta charset="utf-
   <div class="top"><div class="rr-wm">RSI Range · терминал</div>
     <div class="sub">@rsi_range · $period<br>офлайн-снимок</div></div>
   <div class="card hero">
-    <div class="hero-main"><div class="rr-label">Итог · по журналу, до комиссий</div>
+    <div class="hero-main"><div class="rr-label">Итог · по журналу, после комиссий</div>
       <div class="hero-num $total_class">$total_r</div>
       <div class="hero-sub">$closed закрытых · $wins побед · $losses пораж.</div></div>
     <div class="hero-side">
       <div class="mrow"><span>Матожидание на сделку</span><b class="$exp_class">$exp_r</b></div>
       <div class="mrow"><span>Winrate</span><b class="neutral">$winrate%</b></div>
-      <div class="mrow"><span>Чистый ход, без плеча</span><b class="$move_class">$move_pct</b></div>
+      <div class="mrow"><span>Ход цены, без комиссий</span><b class="$move_class">$move_pct</b></div>
       <div class="mrow"><span>Просадка max от пика</span><b class="negative">$max_dd</b></div>
       <div class="mrow"><span>В работе</span><b class="neutral">$open</b></div>
     </div>
@@ -1047,7 +1047,7 @@ html,body{{width:1200px;height:630px;overflow:hidden}}
 </style></head><body><div class="card">
 <div class="top"><span class="rr-wm">RSI Range</span><span class="live">Живой терминал</span></div>
 <div class="num">{sign}{abs(total_r):.1f}R</div>
-<div class="sub">итог за всю историю, до комиссий<br><b>{trades} {words}</b> · каждая в проверяемом журнале</div>
+<div class="sub">итог за всю историю, после комиссий<br><b>{trades} {words}</b> · каждая в проверяемом журнале</div>
 <div class="eq">{_equity_svg(equity, w=1104, h=196, pad=10)}</div>
 {_foot("CSV + SHA-256 · минусы не скрываются · 18+")}
 </div></body></html>"""

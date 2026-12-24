@@ -178,7 +178,7 @@ def build_week_frame_html(period: str, trades: list[dict], k: int, *, summary: b
                     f"{tx}</div><div class='hs' style='font-size:22px'>{note}</div></div>")
         stops = sum(1 for t in trades if float(t["result_r"]) <= -0.99)
         worst = st["worst"]
-        worst_note = (f"стоп −1R × {stops}" if stops > 1
+        worst_note = (f"стопов: {stops}" if stops > 1
                       else _esc(worst["symbol"].split("/")[0]))
         body = ("<div class='stats'>"
                 + card("Лучшая", st["best"]["result_r"],
@@ -195,7 +195,7 @@ def build_week_frame_html(period: str, trades: list[dict], k: int, *, summary: b
                 f"<div class='oline'>{n_trades(st['n'])} · винрейт {wr}%<br>"
                 f"все закрытые сделки, без отбора</div>"
                 f"<div class='cta'>{cta} {_esc(channel)}</div>"
-                f"<div class='note'>R — в долях риска, по журналу, до комиссий · "
+                f"<div class='note'>R — в долях риска, по журналу, после комиссий · "
                 f"не финансовый совет"
                 f"</div></div>")
     return (
@@ -206,7 +206,7 @@ def build_week_frame_html(period: str, trades: list[dict], k: int, *, summary: b
         f"<div class='hero'><div class='hl'>{hero}</div>"
         f"<div class='hv {cls}'>{val}</div><div class='hs'>{sub}</div></div>"
         f"<div class='eq'>{equity_svg(st['cum'], k)}</div>{body}"
-        f"<div class='foot'><div>R — в долях риска, по журналу, до комиссий</div>"
+        f"<div class='foot'><div>R — в долях риска, по журналу, после комиссий</div>"
         f"<div>не финансовый совет</div></div>{over}</div>")
 
 

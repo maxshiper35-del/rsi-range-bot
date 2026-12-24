@@ -167,7 +167,7 @@ def test_format_about_contains_disclaimer_parts(fresh_db):
 
 
 def test_journal_qualifier_on_stats_about_and_channel(fresh_db):
-    """Агрегаты журнала (итог R, матожидание) — с оговоркой «по журналу, до комиссий» и
+    """Агрегаты журнала (итог R, матожидание) — с оговоркой «по журналу, после комиссий» и
     ссылкой на минутную проверку /backtest: журнал судит по часовым свечам и без издержек,
     минутная проверка 30.10 ушла в минус. Одна строка на экран/пост, не стена дисклеймеров."""
     from app.delivery import templates
@@ -179,7 +179,7 @@ def test_journal_qualifier_on_stats_about_and_channel(fresh_db):
     about = bot.format_about()
     assert templates.JOURNAL_BASIS in about and "по минутным свечам" in about
     assert "по факту исполнения" not in about and "12 мес" not in about
-    assert "часовой модели и до комиссий" in bot.format_backtest_summary()
+    assert "часовой модели, после комиссий" in bot.format_backtest_summary()
     for txt in (bot.format_channel_stats(st), bot.format_channel_live_board(st, {})):
         assert templates.CHANNEL_JOURNAL_NOTE in txt and "@rsirange_bot" in txt
     assert "/backtest" not in bot.format_stats({"trades": 0, "open": 0})   # нет цифр — нет оговорки
@@ -1264,7 +1264,7 @@ def test_format_stats_move_and_epoch_blocks():
           "expectancy_r": 0.5, "total_r": 1.0, "open": 4}
     txt = bot.format_stats(st, ep, "14.07")
     assert "тейк в среднем <b>+4.50%</b>" in txt and "стоп <b>-2.10%</b>" in txt
-    assert "Чистое движение суммарно: <b>+18.6%</b>" in txt
+    assert "Движение цены суммарно, без комиссий: <b>+18.6%</b>" in txt
     assert "🆕 Новый код (сигналы с 14.07): 2 закрыто" in txt and "открыто 4" in txt
     # без эпохи и движений — старый вид, ничего лишнего
     st0 = {**st, "avg_tp_move_pct": 0.0, "avg_stop_move_pct": 0.0, "total_move_pct": 0.0}

@@ -168,7 +168,7 @@ def test_trial_ended_personal_result_and_honest_sign():
     бесплатном; без суммы в $ и с оговоркой о реальной торговле (замер 30.10)."""
     up = templates.render_trial_ended({"signals": 23, "closed": 11, "total_r": 4.2}, 7)
     assert "Пробный доступ закончился" in up and "сигналов 23, закрылось 11" in up
-    assert "итог по журналу <b>+4.2R</b>" in up and "до комиссий" in up and "$" not in up
+    assert "итог по журналу <b>+4.2R</b>" in up and "после комиссий" in up and "$" not in up
     assert "в реальной торговле" in up and "Прибыль не обещаем" in up
     assert "7 полных сигналов в неделю" in up and "/check" in up and "минус" not in up
     down = templates.render_trial_ended({"signals": 9, "closed": 6, "total_r": -2.0}, 7)
@@ -290,18 +290,18 @@ def test_trail_only_exit_line_states_tp_is_reference():
 
 
 def test_journal_qualifier_on_paywall_digest_and_channel_posts():
-    """Агрегаты журнала на пейволле, в дайджесте и постах канала — «по журналу, до комиссий»
+    """Агрегаты журнала на пейволле, в дайджесте и постах канала — «по журналу, после комиссий»
     (минутная проверка 30.10 ушла в минус); $ из R названы расчётом; «забрано» не пишем."""
     basis = templates.JOURNAL_BASIS
     st = {"trades": 431, "open": 5, "winrate": 0.39, "expectancy_r": 0.11, "total_r": 48.6}
     teaser = templates.render_teaser(_sig(), 812, stats=st, open_channel="@rsi_range")
     assert f"матож. +0.11R/сделку {basis}" in teaser
     assert basis in templates.render_winback("wb1", 7, 5, stats=st)
-    assert "итог +48.6R до комиссий" in templates.render_trial_last_day(7, st)
+    assert "итог +48.6R после комиссий" in templates.render_trial_last_day(7, st)
     assert templates.CHANNEL_JOURNAL_NOTE in templates.render_milestone(500, st)
     res = templates.render_result(_closed(), display_leverage=10.0,
                                   streak={"n": 10, "sum_r": 3.4, "wins": 5})
-    assert f"R и % — расчёт {basis}" in res and "/stats" in res
+    assert f"R — расчёт {basis}; % — ход цены без них" in res and "/stats" in res
     old = _closed()
     del old["price_move_pct"]
     assert f"R — расчёт {basis}" in templates.render_result(old)
@@ -309,7 +309,7 @@ def test_journal_qualifier_on_paywall_digest_and_channel_posts():
           "total_move_pct": 7.4}
     plain = templates.render_weekly_digest("20.10–26.10", wk, st)
     assert f"⚠️ R — расчёт {basis}" in plain and templates.EXEC_CHECK in plain
-    assert "Чистый ход сделок: <b>+7.4%</b>" in plain and "забрано" not in plain
+    assert "Ход цены по сделкам: <b>+7.4%</b>" in plain and "забрано" not in plain
     usd = templates.render_weekly_digest("20.10–26.10", wk, st, depo=(1000.0, 1.0))
     assert f"⚠️ R и $ — расчёт {basis}" in usd and usd.count(basis) == 1
 

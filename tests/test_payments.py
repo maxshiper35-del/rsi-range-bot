@@ -862,7 +862,7 @@ def test_trial_summary(fresh_db):
     payments.record_delivery(960, 5, "teaser")                         # тизер — не в итоге
     db.execute("UPDATE users SET trial_granted_at=? WHERE tg_id=?",
                ((now - timedelta(days=5)).isoformat(), 960))
-    assert payments.trial_summary(960) == {"signals": 4, "closed": 2, "total_r": 1.5}
+    assert payments.trial_summary(960) == {"signals": 4, "closed": 2, "total_r": 1.48}
 
     payments.register_user(961)
     assert payments.trial_summary(961) is None                         # триала не было
@@ -983,7 +983,7 @@ def test_missed_teaser_r_counts_only_teasers_closed_in_window(fresh_db):
     payments.record_delivery(50, 4, "full")
     res = payments.missed_teaser_r(50, "2026-08-03T00:00:00+00:00",
                                    "2026-08-10T00:00:00+00:00")
-    assert res == {"n": 2, "total_r": 1.26}
+    assert res == {"n": 2, "total_r": 1.24}               # после комиссий (0.011R × 2)
     assert payments.missed_teaser_r(999, "2026-08-03T00:00:00+00:00",
                                     "2026-08-10T00:00:00+00:00") == {"n": 0, "total_r": 0.0}
 
@@ -1030,9 +1030,9 @@ def test_weekly_discipline_math(fresh_db):
     _mark(700100, a)
     c = payments.weekly_discipline(
         700100, "2026-08-10T00:00:00+00:00", "2026-08-17T00:00:00+00:00")
-    assert c["closed_n"] == 3 and c["closed_r"] == 4.0
-    assert c["taken_n"] == 1 and c["taken_r"] == 2.0
-    assert c["skipped_n"] == 2 and c["skipped_r"] == 2.0
+    assert c["closed_n"] == 3 and c["closed_r"] == 3.97            # после комиссий
+    assert c["taken_n"] == 1 and c["taken_r"] == 1.99
+    assert c["skipped_n"] == 2 and c["skipped_r"] == 1.98
     assert c["skipped_short"] == 2 and c["skipped_long"] == 0
     # закрытие ВНЕ окна не считается
     c2 = payments.weekly_discipline(
@@ -1049,7 +1049,7 @@ def test_taken_stats_and_discipline_render(fresh_db):
     _mark(700200, a)
     _mark(700200, b)
     ms = payments.taken_stats(700200)
-    assert ms["trades"] == 2 and ms["total_r"] == 0.9 and ms["winrate"] == 0.5
+    assert ms["trades"] == 2 and ms["total_r"] == 0.88 and ms["winrate"] == 0.5
     txt = templates.render_discipline_block({
         "closed_n": 5, "closed_r": 3.2, "taken_n": 2, "taken_r": 0.9,
         "skipped_n": 3, "skipped_r": 2.3, "skipped_short": 3, "skipped_long": 0})

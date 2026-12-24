@@ -89,7 +89,7 @@ def _head(channel: str, eyebrow: str) -> str:
 
 def _slide(inner: str, page: int, pages: int) -> str:
     return (f"<style>{_SLIDE_CSS}</style><div class='sl'>{inner}"
-            f"<div class='foot'><div>R — в долях риска, по журналу, до комиссий · "
+            f"<div class='foot'><div>R — в долях риска, по журналу, после комиссий · "
             f"не финансовый совет</div>"
             f"<div>{page}/{pages}</div></div></div>")
 
@@ -170,16 +170,16 @@ def build_story_html(period: str, trades: list[dict], channel: str = "@rsi_range
           f"{_tiles(trades, st['n'])}"
         + f"<div class='scta'>Все сделки — в {_esc(channel)}</div>"
         + "<div class='hs' style='margin-top:22px'>все закрытые сделки, без отбора · "
-          "R по журналу, до комиссий · не финансовый совет</div></div>")
+          "R по журналу, после комиссий · не финансовый совет</div></div>")
 
 
 def captions(period: str, trades: list[dict], channel: str = "@rsi_range") -> dict[str, str]:
     """Подписи к видео-итогу и карусели — в формате, согласованном для публикаций."""
     st = week_stats(trades)
     base = (f"Итог дня {period}: {n_trades(st['n'])}, {st['wins']} в плюс / {st['losses']} "
-            f"в минус, {_r(st['total'])} по журналу, до комиссий. Все сделки, без отбора. "
+            f"в минус, {_r(st['total'])} по журналу, после комиссий. Все сделки, без отбора. "
             f"Сигналы — в Telegram: {channel}. Не финансовый совет. {TAGS}")
-    carousel = (f"Итог дня {period}: {_r(st['total'])} по журналу, до комиссий "
+    carousel = (f"Итог дня {period}: {_r(st['total'])} по журналу, после комиссий "
                 f"({n_trades(st['n'])}). "
                 "Листайте: все сделки дня и как читать R. "
                 f"Сигналы — в Telegram: {channel}. Не финансовый совет. {TAGS}")

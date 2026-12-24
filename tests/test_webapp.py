@@ -229,7 +229,7 @@ def test_api_take_toggles_and_my_stats(fresh_db, webapp_token, monkeypatch):
         r1 = c.post("/api/take", json={"signal_id": a, "taken": True}, headers=hdr)
         r2 = c.post("/api/take", json={"signal_id": b, "taken": True}, headers=hdr)
         ms = json.loads(r2.get_data(as_text=True))["my_stats"]
-        assert ms["trades"] == 2 and ms["total_r"] == 1.4 and ms["winrate"] == 0.5
+        assert ms["trades"] == 2 and ms["total_r"] == 1.38 and ms["winrate"] == 0.5
         assert json.loads(r1.get_data(as_text=True))["ok"] is True
         me = json.loads(c.get("/api/me", headers=hdr).get_data(as_text=True))
         assert sorted(me["taken"]) == sorted([a, b])
@@ -237,7 +237,7 @@ def test_api_take_toggles_and_my_stats(fresh_db, webapp_token, monkeypatch):
         assert "entry" not in json.dumps(me["recent_closed"])  # уровней в списке нет
         r3 = c.post("/api/take", json={"signal_id": b, "taken": False}, headers=hdr)
         ms = json.loads(r3.get_data(as_text=True))["my_stats"]
-        assert ms["trades"] == 1 and ms["total_r"] == 2.4
+        assert ms["trades"] == 1 and ms["total_r"] == 2.39          # 2.4 минус комиссия 0.011R
 
 def test_api_take_body_shape_and_range(fresh_db, webapp_token):
     """По ревью 13.08: не-dict JSON и id за 64 бита — чистый 400, не 500."""
@@ -302,8 +302,8 @@ def test_symbols_best_worst_public(fresh_db):
     with flask_app.test_client() as c:
         raw = c.get("/api/stats").get_data(as_text=True)
     d = json.loads(raw)["symbols"]
-    assert d["best"][0]["s"] == "AAA" and d["best"][0]["r"] == 3.0
-    assert d["worst"][0]["s"] == "BBB" and d["worst"][0]["r"] == -1.0
+    assert d["best"][0]["s"] == "AAA" and d["best"][0]["r"] == 2.99
+    assert d["worst"][0]["s"] == "BBB" and d["worst"][0]["r"] == -1.01
     assert "setup" not in raw and "6226" not in raw
 
 
@@ -325,8 +325,8 @@ def test_my_stats_eq_and_strategy_comparison(fresh_db, webapp_token, monkeypatch
         for sid in (a, b):
             c.post("/api/take", json={"signal_id": sid, "taken": True}, headers=hdr)
         ms = json.loads(c.get("/api/me", headers=hdr).get_data(as_text=True))["my_stats"]
-    assert [p["r"] for p in ms["eq"]] == [2.0, 3.5]                 # кумулятив
-    assert ms["strat_r"] == 2.5 and ms["strat_n"] == 3              # с первого отмеченного
+    assert [p["r"] for p in ms["eq"]] == [1.99, 3.48]               # кумулятив, после комиссий
+    assert ms["strat_r"] == 2.47 and ms["strat_n"] == 3              # с первого отмеченного
 
 @pytest.fixture
 def admin_env(monkeypatch):
@@ -431,7 +431,7 @@ def test_trade_chart_closed_only_and_shape(fresh_db, monkeypatch):
     assert r.status_code == 200
     d = r.get_json()
     assert d["ok"] and d["entry"] == 100 and d["stop"] == 98 and d["tps"] == [106]
-    assert d["exit_price"] == 105.0 and d["result_r"] == 2.5
+    assert d["exit_price"] == 105.0 and d["result_r"] == pytest.approx(2.445)   # как в списках
     assert len(d["candles"]) == 30 and len(d["candles"][0]) == 5
     assert d["candles"][0][0] == 1754770800          # секунды, не миллисекунды
     assert "setup" not in d and "snapshot" not in d  # таксономия не утекает
@@ -469,7 +469,8 @@ def test_stats_market_and_last_closed(fresh_db, monkeypatch):
     d = flask_app.test_client().get("/api/stats").get_json()
     assert d["market"] == [{"s": "BTC", "px": 76000.0, "pct": -1.7}]
     lc = d["last_closed"]
-    assert lc and lc[0]["id"] == 710 and lc[0]["s"] == "BTC" and lc[0]["r"] == 1.0
+    assert lc and lc[0]["id"] == 710 and lc[0]["s"] == "BTC"
+    assert lc[0]["r"] == pytest.approx(0.945)              # стоп 2% -> комиссия 0.055R
     assert "entry" not in lc[0] and "stop" not in lc[0]   # уровни не в этом списке
 
 
@@ -656,7 +657,8 @@ def test_api_trades_public_filters_pagination_and_no_leak(fresh_db):
     with flask_app.test_client() as c:
         d = json.loads(c.get("/api/trades?limit=2").get_data(as_text=True))
         assert d["total"] == 6 and len(d["items"]) == 2 and d["items"][0]["s"] == "ETH"
-        assert abs(d["sum_r"] - (2.0 + 1.5 * 2 - 1.0 * 3)) < 1e-9 and d["wins"] == 3
+        # итог фильтра — после комиссий: 6 сделок по 0.011R
+        assert d["sum_r"] == round(2.0 + 1.5 * 2 - 1.0 * 3 - 6 * 0.011, 2) and d["wins"] == 3
         page2 = json.loads(c.get("/api/trades?limit=2&offset=2").get_data(as_text=True))
         assert [x["id"] for x in page2["items"]] != [x["id"] for x in d["items"]]
         btc_win = json.loads(c.get("/api/trades?q=btc&res=win").get_data(as_text=True))
@@ -675,10 +677,10 @@ def test_api_stats_splits_and_daily(fresh_db):
     from app import clock
     with flask_app.test_client() as c:
         d = json.loads(c.get("/api/stats").get_data(as_text=True))
-    assert d["split_all"]["side"]["LONG"] == {"n": 2, "r": 1.0, "w": 1}
+    assert d["split_all"]["side"]["LONG"] == {"n": 2, "r": 0.98, "w": 1}
     assert d["split_all"]["tf"]["1h"]["n"] == 2
     if clock.utcnow().isoformat() < "2027-10-20":
-        assert {"d": "2026-10-20", "n": 2, "r": 1.0} in d["daily_all"]
+        assert {"d": "2026-10-20", "n": 2, "r": 0.98} in d["daily_all"]
 
 
 def test_api_me_sub_referral_and_prefs(fresh_db, webapp_token):
@@ -813,7 +815,8 @@ def test_api_account_auth_registration_and_shape(fresh_db, webapp_token):
     assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
     d = json.loads(raw)
     assert d["registered"] and d["is_default"] and d["trades"] == 2
-    assert abs(d["balance"] - 1000 * 1.02 * 0.99) < 0.01 and d["push"] is True
+    want = 1000 * (1 + 0.01 * 1.989) * (1 - 0.01 * 1.011)      # после комиссий 0.011R
+    assert abs(d["balance"] - want) < 0.01 and d["push"] is True
     assert d["items"][0]["s"] == "ETH" and d["items"][0]["usd"] < 0   # свежие сверху, минус честно
     for leak in ("6226", "setup", "123.456", "AAA", "entry", '"stop"'):
         assert leak not in raw

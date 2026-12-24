@@ -104,7 +104,7 @@ def test_render_push_text_and_silence_on_empty_day():
     assert "Твой счёт за вчера: <b>+$20</b> (2 ✅ / 1 🛑)" in txt
     assert "с 28.10: $1 000 → <b>$1 020</b>" in txt
     assert "не реальный счёт" in txt and "Не финансовый совет" in txt
-    assert "по журналу" in txt and "до комиссий" in txt           # $ из R — расчёт журнала
+    assert "по журналу" in txt and "после комиссий" in txt           # $ из R — расчёт журнала
     # вчера ничего не закрылось -> не шлём вовсе; юзер неизвестен -> тоже
     assert M.render_push(_acc([_row(2.0, "2026-10-28T20:00:00+00:00")])) is None
     assert M.render_push(None) is None
@@ -121,7 +121,7 @@ def test_render_account_texts():
     txt = M.render_account(acc)
     assert "$1 000 → <b>$1 020</b>" in txt and "+2.0%" in txt
     assert M._DISCLAIMER in txt and "Вчера: <b>+$20</b>" in txt
-    assert "по журналу" in M._DISCLAIMER and "до комиссий" in M._DISCLAIMER
+    assert "по журналу" in M._DISCLAIMER and "после комиссий" in M._DISCLAIMER
     default = M.compute_account([], start_usd=1000, risk_pct=1, joined_at=_JOIN, now=_NOW,
                                 is_default=True)
     empty = M.render_account(default)
@@ -179,12 +179,13 @@ def test_account_for_reads_db_and_respects_join_and_publicity(fresh_db):
     _db_signal("stopped", -1.0, "2026-10-29T10:00:00+00:00", "2026-10-29T15:00:00+00:00")
     acc = M.account_for(4242, now=_NOW)
     assert acc is not None and acc.is_default and acc.start == 1000 and acc.risk_pct == 1
-    assert acc.trades == 2 and acc.balance == pytest.approx(1000 * 1.01 * 0.99)
+    assert acc.trades == 2 and acc.balance == pytest.approx(
+        1000 * (1 + 0.01 * 0.989) * (1 - 0.01 * 1.011))       # ±1R минус комиссия 0.011R
     assert acc.yesterday.trades == 2
     payments.set_depo(4242, 500.0, 2.0)                       # /depo 500 2
     acc2 = M.account_for(4242, now=_NOW)
     assert (acc2.start, acc2.risk_pct, acc2.is_default) == (500.0, 2.0, False)
-    assert acc2.balance == pytest.approx(500 * 1.02 * 0.98)
+    assert acc2.balance == pytest.approx(500 * (1 + 0.02 * 0.989) * (1 - 0.02 * 1.011))
     assert M.account_for(999999) is None                       # не нажимал /start
 
 

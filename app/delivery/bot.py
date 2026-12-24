@@ -274,7 +274,7 @@ def format_stats(st: dict, epoch_st: dict | None = None,
         move_block = (
             f"Ход цены (без плеча): тейк в среднем <b>{st['avg_tp_move_pct']:+.2f}%</b>, "
             f"стоп <b>{st['avg_stop_move_pct']:+.2f}%</b>\n"
-            f"Чистое движение суммарно: <b>{st.get('total_move_pct', 0):+.1f}%</b>\n")
+            f"Движение цены суммарно, без комиссий: <b>{st.get('total_move_pct', 0):+.1f}%</b>\n")
     epoch_block = ""
     if epoch_st is not None and epoch_label:
         if epoch_st["trades"]:
@@ -299,6 +299,7 @@ def format_stats(st: dict, epoch_st: dict | None = None,
         "────────────────────\n"
         f"{_small_sample_warning(st['trades'])}"
         f"{templates.JOURNAL_NOTE}\n"
+        f"{templates.NET_SINCE_NOTE}\n"
         f"{NO_MANUAL_EDITS_LINE}\n"
         f"{judge_block}"
         "⚠️ Не финансовый совет. Прошлые результаты не определяют будущие."
@@ -790,8 +791,8 @@ def format_backtest_summary(judge_since: str | None = None) -> str:
     judge_line = templates.trail_judge_line(judge_since, backtest=True)
     judge_block = f"{judge_line}\n" if judge_line else ""
     # с минутным судьёй новые сигналы /stats уже не «по той же часовой модели»
-    stats_tail = ("ручных правок, до комиссий." if judge_line else
-                  "ручных правок, но по той же часовой модели и до комиссий.")
+    stats_tail = ("ручных правок, после комиссий." if judge_line else
+                  "ручных правок, но по той же часовой модели, после комиссий.")
     return (
         "🧪 Бэктест стратегии — честный итог\n"
         f"{_LINE}\n"
@@ -1434,6 +1435,8 @@ def xray_channel_markup(bot_username: str | None, sid: int):
     ])
 
 
+# файл — исходные данные: result_r в нём по цене, иначе прежние sha256 перестали бы сходиться
+TRACKRECORD_GROSS_LINE = "result_r в файле — по цене, до комиссий; /stats вычитает комиссии"
 _TRACKRECORD_COLS = ("id", "symbol", "side", "timeframe", "entry", "stop", "tp1", "tp2", "tp3",
                     "status", "result_r", "created_at", "closed_at")
 
@@ -1505,6 +1508,7 @@ def format_channel_live_board(st: dict, by_symbol: dict, cohort: dict | None = N
         lines.append(f"Матожидание: <b>{st['expectancy_r']:+.2f}R</b> на сделку  |  "
                      f"Итог: <b>{st['total_r']:+.2f}R</b>  |  Winrate: {st['winrate']:.0%}")
         lines.append(templates.CHANNEL_JOURNAL_NOTE)
+        lines.append(templates.NET_SINCE_NOTE)
         warn = _small_sample_warning(st["trades"]).rstrip()
         if warn:
             lines.append(warn)
@@ -3429,7 +3433,8 @@ def main() -> None:
         await m.answer_document(
             BufferedInputFile(csv_bytes, filename="rsirange_trackrecord.csv"),
             caption=f"📄 Полный публичный журнал ({len(rows)} сигналов). "
-                   f"SHA-256: {checksum[:16]}…" + (f"\n{judge_line}" if judge_line else ""))
+                   f"SHA-256: {checksum[:16]}…\n{TRACKRECORD_GROSS_LINE}"
+                   + (f"\n{judge_line}" if judge_line else ""))
         await m.answer_document(
             BufferedInputFile(load_verifier_html(), filename="verifier.html"),
             caption="🔍 Проверка в 1 клик: откройте файл в браузере, перетащите CSV — "
@@ -4076,7 +4081,7 @@ def main() -> None:
             chat_id, BufferedInputFile(mp4, filename=f"rsirange_week_{start:%Y%m%d}.mp4"),
             width=weekly_video.W, height=weekly_video.H, supports_streaming=True,
             caption=(f"🎬 Итог недели {period}: {len(trades)} сделок · {total:+.2f}R "
-                     "(до комиссий). Для Reels/Shorts/TikTok — сохраните файл."))
+                     "(после комиссий). Для Reels/Shorts/TikTok — сохраните файл."))
 
     @dp.message(Command("pack"))
     async def _pack_cmd(m):
@@ -4176,7 +4181,7 @@ def main() -> None:
                 log.warning("контент-пак: повтор #%s: %s", row["id"], e)
         total = sum(float(t["result_r"]) for t in trades)
         head = (f"🏭 Контент-пак за {period}: {weekly_video.n_trades(len(trades))}, "
-                f"{total:+.2f}R до комиссий.\n\n"
+                f"{total:+.2f}R после комиссий.\n\n"
                 "• Итог дня (видео) → TikTok, Reels, Shorts\n"
                 "• Карусель → Instagram-пост и фото-режим TikTok\n"
                 "• Сторис → Instagram/TikTok, добавьте стикер-ссылку на t.me/rsi_range\n"
@@ -5221,7 +5226,7 @@ def main() -> None:
         best, worst = await asyncio.to_thread(journal.best_worst_closed,
                                               start_iso, end_iso)
         posts = [(best, "🏆 <b>Сделка недели</b>", "Полный разбор — в один тап ↓")]
-        if worst is not None and worst["result_r"] < 0:
+        if worst is not None and worst["net_r"] < 0:
             posts.append((worst, "🧨 <b>Худшая сделка недели</b>",
                           "Публикуем и минусы: без них статистика — реклама. Разбор ↓"))
         for row, head, note in posts:
@@ -5229,7 +5234,7 @@ def main() -> None:
                 continue
             txt = (f"{head}: {templates.esc(row['symbol'].split('/')[0])} "
                    f"{row['side']} · {templates.esc(row['timeframe'])} — "
-                   f"<b>{row['result_r']:+.2f}R</b>\n{note}")
+                   f"<b>{row['net_r']:+.2f}R</b> после комиссий\n{note}")
             kb = xray_channel_markup(bot_info["username"], row["id"])
             try:
                 png = await _render_png(_review_chart_png, row)
@@ -6095,7 +6100,7 @@ def main() -> None:
                         channel,
                         BufferedInputFile(csv_bytes, filename="rsirange_trackrecord.csv"),
                         caption=f"📄 Еженедельный публичный журнал ({len(rows)} сигналов). "
-                               f"SHA-256: {checksum[:16]}…\n"
+                               f"SHA-256: {checksum[:16]}…\n{TRACKRECORD_GROSS_LINE}\n"
                                "🔍 Проверить неизменность: /trackrecord у @rsirange_bot "
                                "(приложит verifier.html — офлайн-проверка в браузере).")
                     await asyncio.to_thread(journal.record_ledger_hash, len(rows), checksum)

@@ -270,7 +270,7 @@ def test_weekly_card_footer_and_grammar():
 
 
 def test_cards_carry_journal_qualifier():
-    """Недельный отчёт канала, дашборд и og-карточка: итог — «по журналу, до комиссий»
+    """Недельный отчёт канала, дашборд и og-карточка: итог — «по журналу, после комиссий»
     (та же формулировка, что templates.JOURNAL_BASIS); плюс журнала не зовём «прибыльным»."""
     from app.delivery import templates
     week = graphics.build_weekly_card_html(_DATA)
@@ -278,7 +278,7 @@ def test_cards_carry_journal_qualifier():
     assert "прибыльные" not in week and "плюсовые и минусовые" in week
     dash = graphics.build_dashboard_html(_DASH)
     assert templates.JOURNAL_BASIS in dash and "по минутным свечам&nbsp;— /backtest" in dash
-    assert "итог за всю историю, до комиссий" in graphics.build_og_card_html(9.2, 228, [1.0])
+    assert "итог за всю историю, после комиссий" in graphics.build_og_card_html(9.2, 228, [1.0])
 
 
 def test_signal_chart_tags_fit_card_and_never_overlap():

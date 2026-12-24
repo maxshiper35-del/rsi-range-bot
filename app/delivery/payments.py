@@ -120,7 +120,7 @@ def missed_teaser_r(tg_id: int, start_iso: str, end_iso: str) -> dict:
     Знак честный: минусовая неделя показывается минусом (доверие дороже конверсии).
     -> {'n': int, 'total_r': float}"""
     row = db.query_one(
-        "SELECT COUNT(*) AS n, COALESCE(SUM(s.result_r), 0) AS total_r "
+        "SELECT COUNT(*) AS n, COALESCE(SUM(s.net_r), 0) AS total_r "
         "FROM deliveries d JOIN signals s ON s.id = d.signal_id "
         "WHERE d.tg_id = ? AND d.kind = 'teaser' AND s.result_r IS NOT NULL "
         "AND s.closed_at >= ? AND s.closed_at < ?", (tg_id, start_iso, end_iso))
@@ -336,7 +336,8 @@ def trial_summary(tg_id: int) -> dict | None:
     if has_paid_ever(tg_id):
         return None
     rows = db.query(
-        "SELECT s.status, s.result_r FROM deliveries d JOIN signals s ON s.id=d.signal_id "
+        "SELECT s.status, s.net_r AS result_r FROM deliveries d "
+        "JOIN signals s ON s.id=d.signal_id "
         "WHERE d.tg_id=? AND d.kind IN ('full','unlock') AND d.created_at >= ? "
         "AND d.created_at <= ?", (tg_id, u["trial_granted_at"], u["paid_until"]))
     closed = [float(r["result_r"]) for r in rows
@@ -856,7 +857,7 @@ _CLOSED_SQL = ("status IN ('tp1','tp2','tp3','stopped','expired') "
 def taken_stats(tg_id: int) -> dict:
     """Личный итог по отмеченным закрытым (для карточки и Mini App)."""
     rs = [r["result_r"] for r in db.query(
-        f"SELECT s.result_r FROM user_taken ut JOIN signals s ON s.id = ut.signal_id "
+        f"SELECT s.net_r AS result_r FROM user_taken ut JOIN signals s ON s.id = ut.signal_id "
         f"WHERE ut.tg_id=? AND {_CLOSED_SQL} ORDER BY s.closed_at", (tg_id,))]
     wins = sum(1 for r in rs if r > 0)
     return {"trades": len(rs), "total_r": round(sum(rs), 2),
@@ -875,7 +876,7 @@ def weekly_discipline(tg_id: int, start_iso: str, end_iso: str) -> dict | None:
     marked = {r["signal_id"] for r in db.query(
         "SELECT signal_id FROM user_taken WHERE tg_id=?", (tg_id,))}
     closed = list(db.query(
-        f"SELECT id, side, result_r FROM signals WHERE {_CLOSED_SQL} "
+        f"SELECT id, side, net_r AS result_r FROM signals WHERE {_CLOSED_SQL} "
         f"AND closed_at >= ? AND closed_at < ?", (start_iso, end_iso)))
     taken = [r for r in closed if r["id"] in marked]
     skipped = [r for r in closed if r["id"] not in marked]

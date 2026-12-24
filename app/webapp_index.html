@@ -895,7 +895,7 @@ function renderOverview(noAnim) {
       <div class="hero-sub"><span class="pill ${exp >= 0 ? "pos" : "neg"}">${fmtR(exp, 2)} на сделку</span>
         <span class="pill">${st.trades || 0} закрытых</span>
         <span class="pill">PF ${d.pf ? d.pf.toFixed(2) : "—"}</span></div>
-      <div class="foot-note">Цифры — по журналу, до комиссий · проверка исполнения по минутным свечам — /backtest</div>
+      <div class="foot-note">Цифры — по журналу, после комиссий; проскальзывание и фандинг не вычтены · проверка исполнения по минутным свечам — /backtest</div>
     </div>
     <div class="hero-chart" data-lwc="eq">${pts.length < 2 ? `<div class="chart-empty">мало закрытий для кривой</div>` : ""}<div class="chart-read" id="eqRead"></div></div>
     <div class="hero-foot">${seg("data-eqp", [["30", "30Д"], ["90", "90Д"], ["all", "Всё"]], EQP, true)}
@@ -1198,7 +1198,7 @@ function btCard() {
   const f = s => s ? s.slice(8, 10) + "." + s.slice(5, 7) + "." + s.slice(0, 4) : "?";
   return `<section><div class="card-h"><h3>Бэктест 5 лет</h3><span class="aside">модель, не живой журнал</span></div>
     <div class="bt-wrap"><div class="bt">${g}</div></div>
-    <div class="bt-legend"><span><i class="lg"></i>модель (до ${lastModel})</span><span><i class="lg f"></i>факт (живой журнал, до комиссий)</span><span><i class="lg p"></i>текущий месяц</span></div>
+    <div class="bt-legend"><span><i class="lg"></i>модель (до ${lastModel})</span><span><i class="lg f"></i>факт (живой журнал, после комиссий)</span><span><i class="lg p"></i>текущий месяц</span></div>
     ${fk.length ? `<div class="mystat" style="margin-top:10px">факт с ${fk[0]}: <b>${fk.length}</b> мес. · <b class="${cls(fSum)}">${fmtR(fSum)}</b> · плюсовых <b>${fPos}/${fk.length}</b> — по живому журналу</div>` : ""}
     <div class="bt-stats"><span>плюсовых месяцев <b>${pos}/${n}</b> (${Math.round(pos / n * 100)}%)</span>
       <span>медиана <b>${fmtR(sorted[Math.floor(n / 2)])}</b></span><span>худший <b class="dn">${fmtR(sorted[0])}</b></span>
@@ -1258,7 +1258,7 @@ function renderTrades() {
     h += `<div class="rows">${TR.items.map(o => tradeRow(o, `${ddmm(o.d)}${o.h != null ? " · " + holdTxt(o.h) + " в сделке" : ""}`)).join("")}</div>
       ${TR.items.length < TR.total ? `<button class="btn more" data-trmore="1"${TR.loading ? " disabled" : ""}>${TR.loading ? "загрузка…" : `Показать ещё · ${TR.total - TR.items.length}`}</button>` : ""}`;
   }
-  h += `</section><div class="foot">Это та же история, что в /trackrecord у бота (CSV + SHA-256); цифры — по журналу, до комиссий, проверка исполнения по минутным свечам — /backtest. Сделки без входа (лимитка не исполнилась) не считаются. ⚠ Не финансовый совет.</div>`;
+  h += `</section><div class="foot">Это та же история, что в /trackrecord у бота (CSV + SHA-256; в файле result_r по цене). Цифры здесь — по журналу, после комиссий; проверка исполнения по минутным свечам — /backtest. Сделки без входа (лимитка не исполнилась) не считаются. ⚠ Не финансовый совет.</div>`;
   const focused = document.activeElement && document.activeElement.id === "trq";
   const caret = focused ? document.activeElement.selectionStart : null;
   $("#app").innerHTML = h;
@@ -1320,7 +1320,7 @@ function renderAccount(noAnim) {
       <div class="hero-num" id="accNum">${heroUsd(a.balance)}</div>
       <div class="hero-sub"><span class="pill ${pnlC}">${fmtUsd(a.pnl_usd, true)} · ${fmtPct(a.pnl_pct)}</span>
         <span class="pill">старт ${fmtUsd(a.start)} · риск ${+a.risk_pct}%</span>
-        <span class="pill ghost">по журналу, до комиссий</span></div>
+        <span class="pill ghost">по журналу, после комиссий</span></div>
     </div>
     <div class="hero-chart" data-lwc="acct">${pts.length < 2 ? `<div class="chart-empty">Сделок с твоего прихода ещё не закрылось — кривая появится с первой закрытой.</div>` : ""}<div class="chart-read" id="accRead"></div></div>
     <div class="hero-foot"><div class="meta" style="text-align:left">вчера ${y.trades ? `<b class="${cls(y.pnl_usd)}">${fmtUsd(y.pnl_usd, true)}</b> · ${y.wins}✓ ${y.losses}✕` : "<b>без сделок</b>"}</div>
@@ -1364,7 +1364,7 @@ function renderAccount(noAnim) {
     ${a.push_on === false ? "" : `<div class="set" style="margin-top:14px;border-top:1px solid var(--line2);padding-top:14px"><div class="lbl">Утренний отчёт в личку<small>около 06:00 UTC — что вчерашние сделки сделали со счётом (только если они были)</small></div>
       <div class="tgl ${a.push ? "on" : ""}" data-acpush="1" role="switch" aria-checked="${!!a.push}" aria-label="Утренний отчёт" tabindex="0"></div></div>`}
   </section>`);
-  h += sec(`<div class="foot">Это расчёт по журналу опубликованных сделок, не реальный счёт: сложный процент от текущего баланса, до комиссий и проскальзывания, сделки до твоего прихода не входят. Проверка исполнения по минутным свечам — /backtest. ⚠ Не финансовый совет. Прошлые результаты не определяют будущие.</div>`);
+  h += sec(`<div class="foot">Это расчёт по журналу опубликованных сделок, не реальный счёт: сложный процент от текущего баланса, после комиссий, без проскальзывания и фандинга, сделки до твоего прихода не входят. Проверка исполнения по минутным свечам — /backtest. ⚠ Не финансовый совет. Прошлые результаты не определяют будущие.</div>`);
   app.innerHTML = h;
   if (!noAnim && !REDUCED && !ACC_INTRO) { ACC_INTRO = true; countUp($("#accNum"), a.start, a.balance, heroUsd); }
 }
@@ -1494,7 +1494,7 @@ function renderMine(noAnim) {
   const ss = ME.since_stats, pos = ME.positions || [], tk = ME.taken || [];
   const fmtP = v => String(+v);
   let stat = ss && ss.trades
-    ? `${FFA() ? "с вашего прихода" : "с подписки"}${ME.since ? " · " + ddmm(ME.since) : ""} · по журналу, до комиссий: <b class="${cls(ss.total_r || 0)}">${fmtR(ss.total_r || 0)}</b> · ${ss.trades} закрытых`
+    ? `${FFA() ? "с вашего прихода" : "с подписки"}${ME.since ? " · " + ddmm(ME.since) : ""} · по журналу, после комиссий: <b class="${cls(ss.total_r || 0)}">${fmtR(ss.total_r || 0)}</b> · ${ss.trades} закрытых`
     : `${FFA() ? "с вашего прихода" : "с подписки"}: закрытых сделок пока нет`;
   const urs = pos.filter(o => o.ur != null);
   if (urs.length) {
