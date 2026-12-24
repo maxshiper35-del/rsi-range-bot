@@ -14,7 +14,7 @@ from scripts.binance_metrics_fetch import HOST, fetch, run_calls
 from scripts.binance_metrics_fetch import root as bm_root
 from scripts.measure_listing_short import ffile
 
-ARCHIVE_START, K_START, END = "2021-12", "2019-09", "2026-10"
+ARCHIVE_START, K_START, END = "2021-12", "2019-09", "2026-11"
 
 
 def dfile(s: str, ym: str):
