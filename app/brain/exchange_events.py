@@ -54,9 +54,10 @@ FACTS = {
 
 
 def _names(s: str) -> tuple[str, ...]:
+    """Тикеры из перечня. Без пробелов, но не обязательно латиницей: на Binance есть и 币安人生."""
     s = re.sub(r"\(.*?\)", "", s)
     parts = re.split(r",\s*and\s+|,\s*|\s+and\s+|\s*&\s*", s)
-    return tuple(x.strip() for x in parts if re.fullmatch(r"[A-Za-z0-9]{1,15}", x.strip()))
+    return tuple(x.strip() for x in parts if re.fullmatch(r"\S{1,20}", x.strip()))
 
 
 def parse_title(title: str) -> dict | None:

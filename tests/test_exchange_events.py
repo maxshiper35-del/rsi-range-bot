@@ -50,6 +50,8 @@ _OLD = [("old", "Notice of Removal of Spot Trading Pairs - 2026-11-20", NOW - ti
                                                            "2022-07-08")),
     (TAG, ("tag", ("BANK", "INIT", "ZIL"), None)),
     ("Binance Will Extend the Monitoring Tag to GPS on 2025-03-07", ("tag", ("GPS",), None)),
+    ("Binance Will Delist 币安人生 and ABC on 2027-01-08", ("delist", ("币安人生", "ABC"),
+                                                          "2027-01-08")),
     ("Binance Will Delist USDP on 2026-09-24", None),                    # стейблкоин
     ("Binance Will Delist Non-MiCA Compliant Stablecoin Trading Pairs For EEA Users on "
      "2025-03-31", None),
