@@ -21,11 +21,19 @@ from time import monotonic as _monotonic
 import pandas as pd
 
 from app import clock
-from app.brain import journal
+from app.brain import exchange_events, journal
 from app.brain.risk import calculate_position
 from app.brain.smc_setups import SMCEngine
 from app.core.signal_engine import Signal
-from app.delivery import feedback, graphics, my_account, publication, templates, usage
+from app.delivery import (
+    event_alerts,
+    feedback,
+    graphics,
+    my_account,
+    publication,
+    templates,
+    usage,
+)
 from app.power import battery_alert_text, should_alert_battery
 from app.power import pmset_batt as _pmset_batt
 
@@ -6195,6 +6203,47 @@ def main() -> None:
             _rating_state["task"] = spawn(_rating_cycle(channel_rating.MAX_PER_TICK),
                                           name="channel-rating")
 
+    # --- события Binance: делистинг и метка риска (25.12.2026)
+    _events_poll = event_alerts.FeedPoll(_monotonic)
+    _events_state: dict = {"task": None}
+
+    async def _deliver_events() -> None:
+        channel = runtime.signals_channel()
+
+        async def _post(text: str) -> int:
+            msg = await call_with_flood_retry(lambda: bot.send_message(
+                channel, text, parse_mode="HTML", reply_markup=_channel_kb("chevent"),
+                disable_web_page_preview=True))
+            return msg.message_id
+
+        async def _dm(uid: int, text: str) -> None:
+            await call_with_flood_retry(lambda: bot.send_message(
+                uid, text, parse_mode="HTML", disable_web_page_preview=True), max_wait=30.0)
+
+        users = list(dict.fromkeys([*cfg.admin_ids,
+                                    *await asyncio.to_thread(payments.all_user_ids)]))
+        await event_alerts.deliver_pending(
+            clock.utcnow(), await asyncio.to_thread(journal.open_signals_brief), users,
+            post_channel=_post if channel and runtime.channel_enabled() else None,
+            send_dm=_dm, is_dead=_dead_recipient)
+
+    async def _mt_exchange_events():
+        # лента раз в 5 минут; рассылка — фоном: десятки личек с паузами не держат такт
+        if not runtime.exchange_events_enabled():
+            return
+        if _events_poll.due():
+            try:
+                fresh = await asyncio.to_thread(exchange_events.sync)
+            except Exception as e:                         # noqa: BLE001 — сеть, лимит, формат
+                _events_poll.failed(e)
+            else:
+                _events_poll.fails = 0
+                if fresh:
+                    log.info("события Binance: новых %d", len(fresh))
+        task = _events_state["task"]
+        if (task is None or task.done()) and await asyncio.to_thread(exchange_events.pending):
+            _events_state["task"] = spawn(_deliver_events(), name="exchange-events")
+
     # без этих блоков платящие не получают доступ или не теряют его вовремя: их сбой делает
     # такт неудачным и гасит пульс dead-man (аудит кода 30.10, §3.6 п.4)
     _MAINT_CRITICAL = frozenset({"истечение подписок", "активация USDT"})
@@ -6225,6 +6274,7 @@ def main() -> None:
             ("счёт за вчера", _mt_account_push),
             ("недельный дайджест", _mt_weekly_digest),
             ("рейтинг каналов", _mt_channel_rating),
+            ("события Binance", _mt_exchange_events),
         ])
 
     async def _send_digests(d_text, d_label, d_wk, d_st, start_iso, end_iso):

@@ -7,6 +7,7 @@ runtime.py — настройки, правимые из Telegram без рес�
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 
 from app import clock, db
 from app.config import get_settings
@@ -733,6 +734,19 @@ def game_prize_days() -> int:
     return max(_num("game_prize_days", int, 3), 0)
 
 
+def exchange_events_enabled() -> bool:
+    """Оповещать ли о делистингах и метках риска Binance (канал и личка). Дефолт вкл
+    (решение владельца 25.12.2026)."""
+    return (_raw("exchange_events_enabled") or "1").lower() in _TRUE
+
+
+def exchange_events_since() -> datetime | None:
+    """С какого момента события Binance — новости: время первого чтения ленты. None — ленту ещё
+    не читали. Отдельная отметка, а не «таблица событий пуста»: пустой она бывает и позже."""
+    return _num("exchange_events_since",
+                lambda v: datetime.fromisoformat(v).astimezone(timezone.utc), None)
+
+
 def signal_chart_enabled() -> bool:
     """Прикладывать ли к посту сигнала PNG-карту (свечи + зоны входа/стопа/тейков).
     Дефолт выкл: включается из админки после живой проверки рендера (фича-флаг
@@ -796,6 +810,7 @@ def effective() -> dict:
         "trial_days": trial_days(),
         "game_prize_days": game_prize_days(),
         "display_leverage": display_leverage(),
+        "exchange_events_enabled": exchange_events_enabled(),
         "signal_chart_enabled": signal_chart_enabled(),
         "lifecycle_chart_enabled": lifecycle_chart_enabled(),
         "intro_price_stars": intro_price_stars(),

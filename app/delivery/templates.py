@@ -272,8 +272,8 @@ def render_winback(promo_code: str, days: int, valid_days: int,
 
 
 def render_notify(prefs: dict) -> str:
-    """Экран /notify: состояние мьюта и тихих часов (UTC). Гейтят пуш сигналов и раундов игры
-    /game в личку — статистика, результаты и доступ всегда доступны по командам."""
+    """Экран /notify: состояние мьюта и тихих часов (UTC). Гейтят пуш сигналов, событий Binance
+    и раундов игры /game в личку — статистика, результаты и доступ всегда доступны по командам."""
     if prefs.get("muted"):
         state = "🔕 <b>Сигналы выключены</b> — пуш в личку не приходит."
     else:
@@ -287,8 +287,8 @@ def render_notify(prefs: dict) -> str:
         f"{LINE}\n"
         f"{state}\n"
         f"{LINE}\n"
-        "Настройки касаются пуша сигналов и раундов игры /game. Статистика (/stats), "
-        "трек-рекорд и результаты доступны всегда."
+        "Настройки касаются пуша сигналов, оповещений о делистинге на Binance и раундов игры "
+        "/game. Статистика (/stats), трек-рекорд и результаты доступны всегда."
     )
 
 
@@ -605,6 +605,72 @@ def render_result(c: dict, display_leverage: float = 0.0, streak: dict | None = 
         f"R — расчёт {JOURNAL_BASIS}{'; % — ход цены без них' if move_line else ''}. "
         "Вся статистика: /stats у @rsirange_bot"
     )
+
+
+def _join_names(names: list[str]) -> str:
+    """«A», «A и B», «A, B и C»."""
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " и " + names[-1]
+
+
+def _dmy(iso: str) -> str:
+    """'2026-12-22…' -> '22.12.2026'."""
+    return f"{iso[8:10]}.{iso[5:7]}.{iso[:4]}"
+
+
+def render_exchange_event(ev: dict, open_rows: list | None = None) -> str:
+    """Оповещение о событии на Binance: делистинг или метка риска (канал и личка — один текст).
+
+    Только факты: что объявлено, до какого числа что успеть и что было с такими монетами раньше
+    (exchange_events.FACTS). Это не сигнал: шорт после делистинга ещё проверяется вперёд (№30), а
+    каждая третья монета по дороге подскакивала на 30% и больше.
+    ev — строка exchange_events; open_rows — открытые сигналы бота (journal.open_signals_brief):
+    если бот сам сейчас в такой монете, человек должен это увидеть."""
+    from app.brain import exchange_events as ee
+    f = ee.FACTS
+    coins = [c for c in ev["coins"].split(",") if c]
+    names, many = esc(_join_names(coins)), len(coins) > 1
+    released = ev["released_at"]
+    if ev["kind"] == "delist":
+        fut, out = ev.get("futures_until"), ev.get("withdraw_until")
+        steps = [f"продать на споте можно до <b>{_dmy(ev['delist_on'])}</b>",
+                 f"вывести с биржи — до <b>{_dmy(out)}</b>" if out
+                 else "срок вывода — в объявлении"]
+        if fut:
+            steps.insert(0, f"фьючерсы биржа закроет сама <b>{_dmy(fut)}</b> в {fut[11:16]} UTC")
+        head = f"🚫 <b>Binance убирает {names}</b>"
+        body = (
+            f"Объявлено {_dmy(released)} в {released[11:16]} UTC. "
+            f"Если {'эти монеты' if many else 'эта монета'} у вас на Binance:\n"
+            + "".join(f"• {s}\n" for s in steps) +
+            f"\n<b>Как было раньше</b> ({f['delist_n']} монеты с фьючерсом, {f['delist_years']}):\n"
+            f"• в первые 1–2 часа цена обычно падала примерно на {f['first_drop_pct']}%\n"
+            f"• дальше, до закрытия фьючерса, ниже ушли {f['lower_n']} из {f['delist_n']}, "
+            f"обычно ещё на {f['further_drop_pct']}%\n"
+            f"• но {f['spike_n']} из {f['delist_n']} по дороге подскакивали на 30% и больше")
+    else:
+        head = f"⚠️ <b>Метка риска на Binance: {names}</b>"
+        body = (
+            f"{_dmy(released)} Binance поставила {'этим монетам' if many else 'этой монете'} метку "
+            "Monitoring Tag: риск выше обычного, биржа чаще проверяет, оставлять ли монету. "
+            "Торги идут как раньше.\n\n"
+            f"<b>Как было раньше:</b> из {f['tag_n']} монет с такой меткой {f['tag_delisted_n']} "
+            f"({f['tag_delisted_pct']}%) получили объявление о делистинге за полгода, обычно дней "
+            f"через {f['tag_days']}. С 2025 года с этой метки начинались "
+            f"{f['tagged_before_pct']}% делистингов.")
+    up = {c.upper() for c in coins}
+    own = [r for r in open_rows or [] if base_coin(r["symbol"]) in up]
+    warn = ""
+    if own:
+        which = _join_names([f"{esc(base_coin(r['symbol']))} {esc(r['side'])}" for r in own])
+        warn = f"\n\n❗️ У бота сейчас открыт сигнал по такой монете: {which}."
+    return (f"{head}\n{LINE}\n{body}{warn}\n{LINE}\n"
+            f"Это факты, а не сигнал и не совет. "
+            f"<a href=\"{ee.article_url(ev['code'])}\">Объявление Binance</a>")
+
+
+def base_coin(symbol: str) -> str:
+    """'1000PEPE/USDT:USDT' -> 'PEPE': в объявлениях биржи монета — без множителя контракта."""
+    return re.sub(r"^1000+(?=[A-Z])", "", symbol.split("/")[0].upper())
 
 
 def personal_size_line(sig, depo_usd: float, risk_pct: float, max_leverage: int = 20) -> str:
