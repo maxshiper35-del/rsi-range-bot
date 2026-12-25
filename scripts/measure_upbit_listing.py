@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -296,6 +297,13 @@ def cmd_run(_a) -> None:
         line(f"{nm} после 15.06.2026", t[t["t0"] >= SPLIT])
 
 
+def feed(page: int) -> list[dict]:
+    """Страница ленты Upbit. Запрос через curl: клиентам urllib Cloudflare биржи отвечает 429."""
+    r = subprocess.run(["curl", "-sS", "-m", "20", "-H", "Accept: application/json",
+                        FEED.format(page=page)], capture_output=True, text=True, check=True)
+    return json.loads(r.stdout)["data"]["notices"]
+
+
 def forward_notices() -> list[dict]:
     """Объявления после слепка. Каждое хранится таким, каким увидено впервые: время публикации
     задним числом не меняется."""
@@ -303,14 +311,14 @@ def forward_notices() -> list[dict]:
     p.parent.mkdir(parents=True, exist_ok=True)
     kept = {x["id"]: x for x in json.loads(p.read_text())} if p.exists() else {}
     for page in range(1, 60):
-        rows = df.get(FEED.format(page=page), tries=6)["data"]["notices"]
+        rows = feed(page)
         fresh = [x for x in rows if pd.Timestamp(x["first_listed_at"]) > FWD_START]
         new = [x for x in fresh if x["id"] not in kept]
         for x in new:
             kept[x["id"]] = {k: x[k] for k in ("id", "title", "first_listed_at")}
         if not rows or not new:
             break
-        time.sleep(3)
+        time.sleep(5)
     p.write_text(json.dumps(list(kept.values()), ensure_ascii=False, indent=0))
     return sorted(kept.values(), key=lambda x: x["first_listed_at"])
 
