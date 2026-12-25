@@ -119,7 +119,7 @@ def sides(sig: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
 
 def weights(p: dict, x: dict, t: int, r: Rule, rng=None) -> tuple[np.ndarray, np.ndarray]:
     """Веса на сутки t по данным закрытия t−1; второе — вселенная поровну (рынок). С rng сигнал
-    перемешан между монетами — плацебо."""
+    перемешан между монетами — плацебо. x["sig"] — другая сортировка вместо фандинга (№44)."""
     k = t - 1
     f3 = p["f"][:, k - r.win + 1:k + 1]
     ok = (x["live"][:, k] & np.isfinite(p["o"][:, t]) & (x["age"][:, k] >= MIN_LIVE)
@@ -129,7 +129,7 @@ def weights(p: dict, x: dict, t: int, r: Rule, rng=None) -> tuple[np.ndarray, np
     w, m = np.zeros(len(ok)), np.zeros(len(ok))
     if len(j) < 2 * r.side:
         return w, m
-    sig = np.round(f3[j].mean(axis=1), 9)
+    sig = x["sig"][j, k] if "sig" in x else np.round(f3[j].mean(axis=1), 9)
     if rng is not None:
         sig = rng.permutation(sig)
     inv = 1 / x["vol"][j, k]
