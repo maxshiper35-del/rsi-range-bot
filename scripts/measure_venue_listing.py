@@ -7,6 +7,8 @@
   .venv/bin/python -m scripts.measure_venue_listing fetch
   .venv/bin/python -m scripts.measure_venue_listing run
 
+moments сначала требует дневных свечей Upbit (measure_korea_pump fetch): из них курс воны.
+
 Ленты объявлений у этих бирж нет, поэтому событие — первая сделка монеты на бирже: у Coinbase сделка
 с номером 1 пары к доллару (снятые с торгов пары биржа тоже отдаёт), у Bithumb первая минутная свеча
 пары к воне (только нынешние пары). Правило сделки — B из measure_upbit_listing без правок.
@@ -24,11 +26,23 @@ from pathlib import Path
 
 import pandas as pd
 
+from scripts import measure_delist_short as d
+from scripts import measure_spot_listing as sp
+from scripts import measure_upbit_listing as u
+from scripts.binance_metrics_fetch import HOST, fetch, run_calls
 from scripts.binance_metrics_fetch import root as bm_root
+from scripts.measure_listing_short import jobs_for
+from scripts.measure_unlock_short import Market, daily
 
 CB = "https://api.exchange.coinbase.com"
 BT = "https://api.bithumb.com/v1"
 UA = {"User-Agent": "research-fetch/1.0", "Accept": "application/json"}
+START, END = pd.Timestamp("2021-01-01", tz="UTC"), pd.Timestamp("2026-11-13", tz="UTC")
+DAY = u.DAY
+BACKED = u.STABLE | {"PAXG", "XAUT"}                     # привязаны к доллару или золоту
+RENAMED = {"RENDER": "RNDR", "POL": "MATIC", "S": "FTM", "SKY": "MKR", "A": "EOS", "G": "GAL",
+           "KAIA": "KLAY", "VAULTA": "EOS", "SYRUP": "MPL", "AWE": "STPT", "MNT": "BIT"}
+VENUES = {"coinbase": "Coinbase", "bithumb": "Bithumb"}
 
 
 def vroot() -> Path:
@@ -109,12 +123,141 @@ def cmd_moments(_a) -> None:
                     p.write_text(json.dumps(have, indent=0))
                     print(f"{name}: {k}/{len(todo)} {time.strftime('%H:%M:%S')}", flush=True)
         print(name, "пар", len(have), "без первой сделки", sum(v is None for v in have.values()))
+    check_prices()
+
+
+def first_trades(venue: str) -> dict[str, pd.Timestamp]:
+    """Монета → первая сделка на бирже по любой её паре к доллару или воне."""
+    out: dict[str, pd.Timestamp] = {}
+    for pair, t in json.loads((vroot() / f"{venue}_first.json").read_text()).items():
+        a, b = pair.split("-")
+        tk, ts = (b, pd.Timestamp(t, tz="UTC")) if a == "KRW" else (a, pd.Timestamp(t))
+        out[tk] = min(out.get(tk, ts), ts)
+    return out
+
+
+def venue_events(venue: str, syms: set[str]) -> list[dict]:
+    """Первая сделка монеты на бирже при живом перпе Binance старше 7 дней."""
+    first, out = first_trades(venue), []
+    for tk, t0 in first.items():
+        s = perp_of(tk, syms)
+        if not s or tk in BACKED or not START <= t0 <= END or RENAMED.get(tk) in first:
+            continue
+        q, day = u.daily_volume(s, t0), t0.floor("D")
+        if min(q.get(day, 0), q.get(day - DAY, 0)) > 0 and \
+                sum(1 for k, v in q.items() if k < day and v > 0) >= 7:
+            out.append(dict(ann=day, t0=t0, token=tk, sym=s, venue=venue))
+    return out
+
+
+def price_ratio(e: dict, krw: pd.Series) -> float | None:
+    """Цена на бирже к цене перпа по закрытию суток UTC после листинга. Далеко от 1 — другая монета
+    с тем же тикером. krw — вон за доллар."""
+    day = e["t0"].floor("D").tz_localize(None) + DAY
+    time.sleep(0.5)
+    if e["venue"] == "coinbase":
+        a, b = f"{day:%Y-%m-%dT00:00:00Z}", f"{day:%Y-%m-%dT23:59:00Z}"
+        for q in ("USD", "USDC"):
+            x = get(f"{CB}/products/{e['token']}-{q}/candles?granularity=86400&start={a}&end={b}")
+            if x:
+                break
+        px = float(x[0][4]) if x else None
+    else:                                        # часовая свеча, что кончается в полночь UTC
+        x = get(f"{BT}/candles/minutes/60?market=KRW-{e['token']}&count=1"
+                f"&to={day + DAY + pd.Timedelta(hours=9):%Y-%m-%dT%H:%M:%S}")
+        px = float(x[0]["trade_price"]) / krw[day] if x else None
+    c = daily(e["sym"])["o"].get(day + DAY)
+    mult = next((int(m) for m in ("1000000", "1000") if e["sym"] == f"{m}{e['token']}USDT"), 1)
+    return None if px is None or c is None else px * mult / float(c)
+
+
+def check_prices() -> None:
+    p = vroot() / "price_check.json"
+    have = json.loads(p.read_text()) if p.exists() else {}
+    syms = {q.stem for q in (bm_root() / "index").glob("*.txt")}
+    k = pd.read_csv(vroot() / "upbit_1d/KRW-BTC.csv", header=None, index_col=0, parse_dates=True)
+    krw = k[4] / daily("BTCUSDT")["o"].shift(-1)
+    todo = [e for v in VENUES for e in venue_events(v, syms)
+            if f"{v}:{e['token']}" not in have]
+    with ThreadPoolExecutor(6) as ex:
+        for e, r in zip(todo, ex.map(lambda e: price_ratio(e, krw), todo), strict=True):
+            have[f"{e['venue']}:{e['token']}"] = r
+    p.write_text(json.dumps(have, indent=0))
+    print("цена не сошлась:", {k: v and round(v, 3) for k, v in have.items() if not same(v)})
+
+
+def same(ratio: float | None) -> bool:
+    return ratio is not None and 0.75 <= ratio <= 1.33     # корейская премия бывала до 20%
+
+
+def events() -> dict[str, list[dict]]:
+    """События обеих бирж без тех, что ближе 8 дней к листингу той же монеты на Upbit или Binance.
+    Монета вышла на обе новые биржи за 8 дней — событие остаётся у той, где раньше."""
+    syms = {q.stem for q in (bm_root() / "index").glob("*.txt")}
+    known = [(e["sym"], e["t0"]) for e in u.events() + sp.events("binance")]
+    ok = {k for k, v in json.loads((vroot() / "price_check.json").read_text()).items() if same(v)}
+    both = sorted((e for v in VENUES for e in venue_events(v, syms)
+                   if f"{v}:{e['token']}" in ok), key=lambda e: e["t0"])
+    out: dict[str, list[dict]] = {v: [] for v in VENUES}
+    for e in both:
+        old = any(s == e["sym"] and abs(t - e["t0"]) <= 8 * DAY for s, t in known)
+        twin = any(x["sym"] == e["sym"] and x["venue"] != e["venue"]
+                   and e["t0"] - 8 * DAY <= x["t0"] <= e["t0"] for x in both)
+        if not old and not twin:
+            out[e["venue"]].append(e)
+    return out
+
+
+def cmd_fetch(_a) -> None:
+    calls, need = [], {}
+    for e in (e for v in events().values() for e in v):
+        calls += [lambda s=e["sym"], day=day: fetch(
+            f"{HOST}/daily/klines/{s}/1m/{s}-1m-{day}.zip", u.minute_file(s, day))
+            for day in u.days_of(e)]
+        need.setdefault(e["sym"], set()).update(u.months_of(e))
+        for s in d.BASKET:
+            need.setdefault(s, set()).update(d.months(e["t0"], e["t0"] + 10 * DAY))
+    for s, ms in need.items():
+        calls += jobs_for(s, sorted(ms))
+    run_calls(calls)
+
+
+def cmd_run(_a) -> None:
+    mk, ev = Market(), events()
+    got = []
+    for v, name in VENUES.items():
+        t, ex = sp.report(mk, ev[v], name)
+        dif = ex["dif"]
+        print("  разница с похожими по годам:", ", ".join(
+            f"{k} {g.mean():+.1%} ({len(g)})" for k, g in dif.dropna().groupby(ex["t0"].dt.year)))
+        print("  ВЫВОД: " + ("подтверждает №36-Б" if t["net"].mean() > 0 and dif.mean() >= 0.025
+                             else "опровергает №36-Б" if dif.mean() <= 0 else "неясно"))
+        t.to_pickle(vroot() / f"trades_{v}.pkl")
+        got.append(t.assign(venue=v))
+    a = pd.concat(got)
+    lo, hi = u.ci95(a, "net")
+    print(f"\n== Обе вместе: {len(a)} сделок, net {a['net'].mean():+.2%} [95% ДИ {lo:+.2%}; "
+          f"{hi:+.2%}]")
+
+
+def selftest() -> None:
+    ev = events()
+    for v, x in ev.items():
+        t = pd.DataFrame(x)
+        print(f"{VENUES[v]}: событий {len(t)}, {t.groupby(t['t0'].dt.year).size().to_dict()}")
+        assert t["t0"].between(START, END).all() and not t.duplicated("token").any()
+    ab = [e for x in ev.values() for e in x]
+    for s in {e["sym"] for e in ab}:
+        ts = sorted(e["t0"] for e in ab if e["sym"] == s)
+        assert all(b - a > 8 * DAY for a, b in zip(ts, ts[1:], strict=False)), "одна волна дважды"
+    print("самопроверка — OK")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    cmds = {"moments": cmd_moments}
+    cmds = {"moments": cmd_moments, "selftest": lambda _a: selftest(), "fetch": cmd_fetch,
+            "run": cmd_run}
     for c in cmds:
         sub.add_parser(c)
     a = ap.parse_args()
