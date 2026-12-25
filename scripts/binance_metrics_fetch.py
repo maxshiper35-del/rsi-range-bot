@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import io
 import os
 import re
@@ -87,13 +88,29 @@ def fetch_day(sym: str, day: str, sub: str) -> str:
                  root() / sub / sym / f"{sym}-metrics-{day}.csv")
 
 
+def published_by(name: str) -> float:
+    """Когда файл за месяц (…YYYY-MM) или день (…YYYY-MM-DD) точно должен лежать в архиве: конец
+    периода + 3 суток, unix-время. Без даты в имени — 0."""
+    m = re.search(r"(\d{4})-(\d{2})(?:-(\d{2}))?$", name)
+    if not m:
+        return 0.0
+    y, mo, d = int(m[1]), int(m[2]), m[3]
+    end = (dt.datetime(y, mo, int(d), tzinfo=dt.UTC) + dt.timedelta(days=1) if d
+           else dt.datetime(y + mo // 12, mo % 12 + 1, 1, tzinfo=dt.UTC))
+    return (end + dt.timedelta(days=3)).timestamp()
+
+
 def fetch(url: str, path: Path) -> str:
-    if path.exists() or (path.with_suffix(".none")).exists():
+    none, due = path.with_suffix(".none"), published_by(path.stem)
+    # Пометка «файла нет», поставленная до конца периода, ничего не значит: файл ещё не вышел.
+    # Так ноябрь 2026 выпал у 181 монеты (24.12).
+    if path.exists() or (none.exists() and none.stat().st_mtime >= due):
         return "есть"
     data = get(url)
     path.parent.mkdir(parents=True, exist_ok=True)
     if data is None:
-        path.with_suffix(".none").touch()           # файла нет — пометка, чтобы не просить снова
+        if time.time() >= due:
+            none.touch()                            # файла нет — пометка, чтобы не просить снова
         return "нет"
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         path.write_bytes(z.read(z.namelist()[0]))
