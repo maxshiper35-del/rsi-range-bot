@@ -5,6 +5,7 @@
   .venv/bin/python -m scripts.measure_spot_listing selftest
   .venv/bin/python -m scripts.measure_spot_listing fetch
   .venv/bin/python -m scripts.measure_spot_listing run
+  .venv/bin/python -m scripts.measure_spot_listing forward
 
 Правило сделки — B из measure_upbit_listing без правок. События рядом с листингом на Upbit
 (±8 дней) не берутся: проверка должна быть на других монетах и датах.
@@ -13,11 +14,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from scripts import delist_forward as df
 from scripts import measure_delist_short as d
 from scripts import measure_upbit_listing as u
 from scripts.binance_metrics_fetch import HOST, fetch, run_calls
@@ -139,6 +144,43 @@ def cmd_run(_a) -> None:
                                  if dif.mean() <= 0 else "неясно"))
 
 
+def forward_articles() -> list[dict]:
+    """Статьи раздела новых листингов после слепка 14.11.2026."""
+    p = Path(os.environ.get("DATA_ROOT", "data")) / "forward" / "upbit" / "binance_listings.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    kept = {x["code"]: x for x in json.loads(p.read_text())} if p.exists() else {}
+    start = int(pd.Timestamp("2026-11-14 08:50", tz="UTC").timestamp() * 1000)
+    for page in range(1, 40):
+        cat = (df.get(d.CMS.replace("catalogId=161", "catalogId=48").format(page=page)).get("data")
+               or {}).get("catalogs") or []
+        new = [a for a in (cat[0]["articles"] if cat else [])
+               if a["releaseDate"] > start and a["code"] not in kept]
+        for a in new:
+            kept[a["code"]] = {k: a[k] for k in ("code", "title", "releaseDate")}
+        if not new:
+            break
+        time.sleep(2)
+    p.write_text(json.dumps(list(kept.values()), ensure_ascii=False, indent=0))
+    return sorted(kept.values(), key=lambda a: a["releaseDate"])
+
+
+def cmd_forward(_a) -> None:
+    now, perps, ev = pd.Timestamp.now("UTC"), df.live_perps(), []
+    upbit = u.forward_events(perps)
+    seen = {e["token"] for e in events("binance")}
+    for a in forward_articles():
+        t0 = pd.Timestamp(a["releaseDate"], unit="ms", tz="UTC")
+        for tk in tickers(a["title"], "binance"):
+            if tk in seen:
+                continue
+            seen.add(tk)
+            s, why = u.check_perp(tk, t0, perps)
+            if not why and any(e["sym"] == s and abs(e["t0"] - t0) <= 8 * DAY for e in upbit):
+                why = "рядом листинг на Upbit, сделка идёт в №36-В"
+            ev.append(dict(t0=t0, token=tk, sym=s, why=why))
+    u.forward_table("№38 вперёд: листингов спота Binance после 14.11.2026", ev, now)
+
+
 def selftest() -> None:
     f = tickers
     assert f("Binance Will List Hyperliquid (HYPE) with Seed Tag Applied", "binance") == ["HYPE"]
@@ -158,7 +200,8 @@ def selftest() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    cmds = {"selftest": lambda _a: selftest(), "fetch": cmd_fetch, "run": cmd_run}
+    cmds = {"selftest": lambda _a: selftest(), "fetch": cmd_fetch, "run": cmd_run,
+            "forward": cmd_forward}
     for c in cmds:
         sub.add_parser(c)
     a = ap.parse_args()

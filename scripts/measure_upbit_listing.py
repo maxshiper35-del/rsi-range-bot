@@ -330,22 +330,25 @@ def day_candles(s: str, t0: pd.Timestamp) -> pd.DataFrame:
     return x.set_index(pd.to_datetime(x["t"], unit="ms", utc=True))
 
 
+def check_perp(tk: str, t0: pd.Timestamp, perps: set[str]) -> tuple[str | None, str]:
+    """(перп Binance, причина отказа): живой в день объявления и накануне, старше 7 дней."""
+    s = next((x for x in (f"{tk}USDT", f"1000{tk}USDT", f"1000000{tk}USDT", f"1M{tk}USDT")
+              if x in perps), None)
+    if not s:
+        return None, "нет перпа Binance"
+    q, day = day_candles(s, t0)["qv"], t0.floor("D")
+    ok = (q[q.index < day] > 0).sum() >= 7 and min(q.get(day, 0), q.get(day - DAY, 0)) > 0
+    return s, "" if ok else "перп моложе 7 дней или не торговался"
+
+
 def forward_events(perps: set[str]) -> list[dict]:
     out = []
     for a in forward_notices():
         t0 = pd.Timestamp(a["first_listed_at"]).tz_convert("UTC")
         for tk in tickers(a["title"]):
-            if tk in STABLE:
-                continue
-            s = next((x for x in (f"{tk}USDT", f"1000{tk}USDT", f"1000000{tk}USDT", f"1M{tk}USDT")
-                      if x in perps), None)
-            why = "нет перпа Binance"
-            if s:
-                q, day = day_candles(s, t0)["qv"], t0.floor("D")
-                old = (q[q.index < day] > 0).sum() >= 7
-                ok = old and min(q.get(day, 0), q.get(day - DAY, 0)) > 0
-                why = "" if ok else "перп моложе 7 дней или не торговался"
-            out.append(dict(t0=t0, token=tk, sym=s, why=why))
+            if tk not in STABLE:
+                s, why = check_perp(tk, t0, perps)
+                out.append(dict(t0=t0, token=tk, sym=s, why=why))
     return out
 
 
@@ -380,10 +383,20 @@ def similar(e: dict) -> float | None:
 def cmd_forward(_a) -> None:
     now = pd.Timestamp.now("UTC")
     ev = forward_events(df.live_perps())
+    t, dd = forward_table("№36-В: объявлений о паре к воне после 13.11.2026", ev, now)
+    if dd >= 0.20:
+        print("ДОСРОЧНО ЗАКРЫТЬ: просадка 20%")
+    elif len(t) >= FWD_N or now >= FWD_END:
+        print("ПОРА ПОДВОДИТЬ ИТОГ")
+    else:
+        print(f"итог — на {FWD_N} сделках или {FWD_END:%d.%m.%Y}")
+
+
+def forward_table(title: str, ev: list[dict], now: pd.Timestamp) -> tuple[pd.DataFrame, float]:
+    """Сделки правила Б по событиям; -> (закрытые, просадка при 10% капитала на сделку)."""
     similar.events = [e for e in ev if not e["why"]]
     rows = []
-    print(f"№36-В: объявлений о паре к воне после 13.11.2026 — {len(ev)}, по правилу "
-          f"{len(similar.events)}")
+    print(f"{title} — {len(ev)}, по правилу {len(similar.events)}")
     for e in ev:
         t_in = e["t0"].ceil("min") + B.delay
         head = f"  {e['t0']:%d.%m %H:%M} {e['token']:9s}"
@@ -412,7 +425,7 @@ def cmd_forward(_a) -> None:
               f"{r['fund']:+.1%}){vs}")
     if not rows:
         print("закрытых сделок пока нет")
-        return
+        return pd.DataFrame(), 0.0
     t = pd.DataFrame(rows).sort_values("t_exit")
     eq = (1 + 0.10 * t["net"]).cumprod()
     dd = float((1 - eq / eq.cummax().clip(lower=1.0)).max())
@@ -422,12 +435,7 @@ def cmd_forward(_a) -> None:
           f"{dd:.1%}")
     if len(x):
         print(f"против похожих монет: {x.mean():+.2%} (сделок {len(x)}, нужно не меньше +2.5%)")
-    if dd >= 0.20:
-        print("ДОСРОЧНО ЗАКРЫТЬ: просадка 20%")
-    elif len(t) >= FWD_N or now >= FWD_END:
-        print("ПОРА ПОДВОДИТЬ ИТОГ")
-    else:
-        print(f"итог — на {FWD_N} сделках или {FWD_END:%d.%m.%Y}")
+    return t, dd
 
 
 def selftest() -> None:
