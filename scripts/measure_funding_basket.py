@@ -44,6 +44,7 @@ class Rule:
     win: int = 3
     hold: int = 7
     cost: float = FEE + SLIP
+    skip: int = 0                 # сколько самых торгуемых монет пропустить (№40)
 
 
 RULE = Rule()
@@ -123,7 +124,7 @@ def weights(p: dict, x: dict, t: int, r: Rule, rng=None) -> tuple[np.ndarray, np
     ok = (x["live"][:, k] & np.isfinite(p["o"][:, t]) & (x["age"][:, k] >= MIN_LIVE)
           & np.isfinite(f3).all(axis=1) & (x["mmed"][:, k] >= MIN_MOVE) & (x["vol"][:, k] > 0))
     j = np.flatnonzero(ok)
-    j = j[np.argsort(-x["qmed"][j, k], kind="stable")][:r.top]
+    j = j[np.argsort(-x["qmed"][j, k], kind="stable")][r.skip:r.skip + r.top]
     w, m = np.zeros(len(ok)), np.zeros(len(ok))
     if len(j) < 2 * r.side:
         return w, m
