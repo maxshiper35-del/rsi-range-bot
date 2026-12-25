@@ -1,26 +1,37 @@
-"""Замер №34: шорт перед разлоком токенов у команды и инвесторов
-(docs/measurements/2026-12-25-unlock-short.md).
+"""Замеры №34 и №37: шорт перед разлоком токенов у команды и инвесторов
+(docs/measurements/2026-12-25-unlock-short.md, 2026-12-25-unlock-hedged-forward.md).
 
   export DATA_ROOT="/Users/mac/bot ctypto/data"
   .venv/bin/python -m scripts.measure_unlock_short selftest
   .venv/bin/python -m scripts.measure_unlock_short events
   .venv/bin/python -m scripts.measure_unlock_short run
+  .venv/bin/python -m scripts.measure_unlock_short hedged
+  .venv/bin/python -m scripts.measure_unlock_short forward
 
 События — расписания DefiLlama (слепок 14.11.2026): день, когда команде и инвесторам разом
 открывается не меньше 2% токенов в обращении. Шорт перпа Binance с полуночи за 7 дней до полуночи
 через 2 дня после, стоп +30%. Дневные свечи: вход и выход — ровно в полночь UTC.
+№37 — короткое окно (вход за 4 дня, выход в полночь дня разлока) и лонг корзины из 10 крупных
+альтов на ту же сумму: hedged — история для справки, forward — проверка вперёд со входами с
+01.12.2026 по расписанию, снятому до входа.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import urllib.parse
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from scripts import delist_forward as df
 from scripts.binance_metrics_fetch import root as bm_root
+from scripts.measure_delist_short import BASKET
 from scripts.measure_trend_basket import symbols
 from scripts.verify_upbit_listing import COST, DAY, day_funding
 
@@ -29,6 +40,10 @@ SHARE = 2.0                       # % от обращения
 AGE = 30                          # дней истории перпа до входа
 START, END = pd.Timestamp("2021-06-01"), pd.Timestamp("2026-11-30")
 INSIDERS = {"insiders", "privateSale"}
+HCOST = 2 * (0.00055 + 0.0002)            # корзина ликвидная: тейкер и 0.02% на сторону
+FWD_START = pd.Timestamp("2026-12-01")    # первый вход: цены после 30.11.2026 замер не видел
+FWD_N, FWD_END, FWD_MIN = 150, pd.Timestamp("2027-08-31"), 0.0065
+LLAMA = "https://defillama-datasets.llama.fi/"
 
 
 @dataclass(frozen=True)
@@ -38,7 +53,8 @@ class Rule:
     stop: float = 0.30
 
 
-RULE = Rule()
+RULE = Rule()                     # №34
+FWD = Rule(before=4, after=0)     # №37, заморожено до конца проверки
 
 
 def unlocks(d: dict) -> list[tuple[int, float, float]]:
@@ -83,13 +99,19 @@ def daily(s: str) -> pd.DataFrame:
     return x.set_index(pd.to_datetime(x["t"], unit="ms").dt.normalize())
 
 
-def events(share: float = SHARE, insiders: bool = True) -> list[dict]:
+def probe() -> Path:
+    return bm_root().parent / "events_probe" / "probe_data"
+
+
+def events(share: float = SHARE, insiders: bool = True, folder: Path | None = None,
+           names: Iterable[str] | None = None, lo: pd.Timestamp = START,
+           hi: pd.Timestamp = END) -> list[dict]:
     """Дни разлока с живым перпом; несколько разлоков одного дня складываются."""
-    probe = bm_root().parent / "events_probe" / "probe_data"
-    tick = {c["id"]: c["symbol"].upper() for c in json.loads((probe / "cg_list.json").read_text())}
-    perps = set(symbols())
+    tick = {c["id"]: c["symbol"].upper()
+            for c in json.loads((probe() / "cg_list.json").read_text())}
+    perps = set(names or symbols())
     out = []
-    for f in sorted((probe / "emissions_compact").glob("*.json")):
+    for f in sorted((folder or probe() / "emissions_compact").glob("*.json")):
         d = json.loads(f.read_text())
         tk = tick.get(d.get("gecko_id") or "")
         s = next((x for x in (f"{tk}USDT", f"1000{tk}USDT", f"1000000{tk}USDT", f"1M{tk}USDT")
@@ -99,7 +121,7 @@ def events(share: float = SHARE, insiders: bool = True) -> list[dict]:
         by: dict[pd.Timestamp, list[float]] = {}
         for t, ins, circ in unlocks(d) if insiders else all_cliffs(d):
             day = pd.Timestamp(t, unit="s").normalize()
-            if circ > 0 and START <= day <= END:
+            if circ > 0 and lo <= day <= hi:
                 x = by.setdefault(day, [0.0, circ])
                 x[0] += ins
         out += [dict(day=k, sym=s, slug=d["slug"], share=100 * a / c) for k, (a, c) in by.items()
@@ -129,7 +151,16 @@ def short(px: pd.DataFrame, fund: pd.Series, a: pd.Timestamp, b: pd.Timestamp,
             k = hit[0]
             out, last, how = max(w["o"].iloc[k], e * (1 + stop)) * 1.01, w.index[k], "стоп"
     f = float(fund[(fund.index >= a) & (fund.index <= last)].sum())
-    return dict(net=1 - out / e + f - COST, gross=1 - out / e, fund=f, how=how)
+    return dict(net=1 - out / e + f - COST, gross=1 - out / e, fund=f, how=how,
+                end=b if how == "время" else last + DAY)
+
+
+def hedge(px: dict, fund: dict, a: pd.Timestamp, b: pd.Timestamp) -> float:
+    """Лонг корзины крупных альтов поровну с открытия a до открытия b, после издержек."""
+    v = [px[s]["o"][b] / px[s]["o"][a] - 1
+         - fund[s][(fund[s].index >= a) & (fund[s].index < b)].sum()
+         for s in BASKET if s in px and a in px[s].index and b in px[s].index]
+    return float(np.mean(v)) - HCOST
 
 
 class Market:
@@ -264,6 +295,134 @@ def cmd_run(_a) -> None:
     line("следующие", t[~first])
 
 
+def cmd_hedged(_a) -> None:
+    """№37 на той же истории, что и №34, — для справки, не проверка."""
+    mk = Market()
+    t = build(mk, events(), FWD, full=False)
+    t["hedge"] = [hedge(mk.px, mk.fund, r.a, r.end) for r in t.itertuples()]
+    t["tot"] = t["net"] + t["hedge"]
+    wk = t["a"].dt.to_period("W")
+    for nm, c in (("без хеджа", "net"), ("с хеджем", "tot")):
+        lo, hi = ci(t[c], wk)
+        print(f"{nm:10s} n {len(t)}, {t[c].mean():+.2%} [90% ДИ по неделям {lo:+.2%}; {hi:+.2%}], "
+              f"медиана {t[c].median():+.2%}, разброс {t[c].std():.1%}, худшая {t[c].min():+.1%}")
+    print("по годам с хеджем:", ", ".join(f"{k} {g['tot'].mean():+.2%} ({len(g)})"
+                                          for k, g in t.groupby(t["day"].dt.year)))
+    day = pd.date_range(t["a"].min(), END)
+    r = (0.05 * t["tot"]).groupby(t["end"]).sum().reindex(day).fillna(0.0)
+    for nm, q in (("вся история", r), ("с 2025 года", r[r.index >= "2025-01-01"])):
+        eq, w = (1 + q).cumprod(), q.groupby(np.arange(len(q)) // 7).sum()
+        print(f"по 5% капитала на сделку, {nm}: в год {eq.iloc[-1] ** (365 / len(q)) - 1:+.1%}, "
+              f"просадка {(1 - eq / eq.cummax()).max():.1%}, Шарп по неделям "
+              f"{w.mean() / w.std() * np.sqrt(52):.2f}")
+    opened = [((t["a"] <= x) & (t["end"] > x)).sum() for x in day]
+    print(f"одновременно открыто: в среднем {np.mean(opened):.1f}, максимум {max(opened)}")
+
+
+# ───────────────────────── проверка вперёд №37 ─────────────────────────
+
+def snapshots() -> list[tuple[pd.Timestamp, Path]]:
+    """Слепки расписаний по дате. Последнему больше 25 дней — снимается новый."""
+    home = Path(os.environ.get("DATA_ROOT", "data")) / "forward" / "unlock"
+    out = [(pd.Timestamp("2026-11-14"), probe() / "emissions_compact")]
+    out += [(pd.Timestamp(p.name), p) for p in sorted(home.glob("20??-??-??")) if any(p.iterdir())]
+    today = pd.Timestamp.now("UTC").tz_localize(None).normalize()
+    if (today - out[-1][0]).days > 25:
+        p, tmp = home / f"{today:%Y-%m-%d}", home / "tmp"
+        tmp.mkdir(parents=True, exist_ok=True)
+        for slug in df.get(LLAMA + "emissionsProtocolsList"):
+            f = tmp / f"{slug.replace('/', '_')}.json"
+            if f.exists():
+                continue
+            try:
+                x = df.get(LLAMA + "emissions/" + urllib.parse.quote(slug))
+            except RuntimeError as e:
+                print(f"  расписание {slug}: {e}")
+                continue
+            f.write_text(json.dumps(dict(slug=slug, gecko_id=x.get("gecko_id"), unlockEvents=(
+                x.get("metadata") or {}).get("unlockEvents"))))
+        tmp.rename(p)
+        out.append((today, p))
+    return out
+
+
+def forward_events(perps: set[str], hi: pd.Timestamp) -> list[dict]:
+    """Каждое событие — из последнего слепка, сделанного раньше дня входа."""
+    snap, out = snapshots(), []
+    for k, (d0, folder) in enumerate(snap):
+        d1 = snap[k + 1][0] if k + 1 < len(snap) else hi
+        for e in events(folder=folder, names=perps, lo=FWD_START + FWD.before * DAY, hi=hi):
+            a = e["day"] - FWD.before * DAY
+            if d0 < a <= d1:
+                out.append(dict(e, a=a, b=e["day"] + FWD.after * DAY))
+    return sorted(out, key=lambda e: (e["a"], e["sym"]))
+
+
+def live_daily(s: str, now: pd.Timestamp) -> tuple[pd.DataFrame, pd.Series]:
+    ms = int((FWD_START - 45 * DAY).tz_localize("UTC").timestamp() * 1000)
+    k = df.get(f"{df.BN}/fapi/v1/klines?symbol={s}&interval=1d&startTime={ms}&limit=1000")
+    x = pd.DataFrame([(int(r[0]), float(r[1]), float(r[2]), float(r[7])) for r in k],
+                     columns=["t", "o", "h", "qv"])
+    x = x[x["qv"] > 0].set_index(pd.to_datetime(x["t"], unit="ms"))
+    parts, t = [], FWD_START.tz_localize("UTC") - DAY
+    while t < now:                                      # фандинг бывает ежечасным: 30 дней ≤ 1000
+        parts.append(df.funding(s, t, min(now, t + 30 * DAY)))
+        t += 30 * DAY
+    f = pd.concat(parts)
+    f = f[~f.index.duplicated()]
+    f.index = f.index.tz_localize(None)
+    return x, f.groupby((f.index - pd.Timedelta(seconds=1)).normalize()).sum()
+
+
+def cmd_forward(_a) -> None:
+    now = pd.Timestamp.now("UTC")
+    today = now.tz_localize(None).normalize()
+    ev = forward_events(df.live_perps(), today + (FWD.before + 14) * DAY)
+    begun = [e for e in ev if e["a"] <= today]
+    px, fund = {}, {}
+    for s in sorted({e["sym"] for e in begun} | set(BASKET)):
+        px[s], fund[s] = live_daily(s, now)
+    print(f"№37 на {now:%d.%m.%Y %H:%M} UTC: разлоков со входом с {FWD_START:%d.%m.%Y} — "
+          f"{len(begun)}")
+    rows, busy = [], {}
+    for e in begun:
+        s, a = e["sym"], e["a"]
+        if busy.get(s, FWD_START) > a:
+            continue
+        b = min(e["b"], today)
+        r = short(px[s], fund[s], a, b, FWD.stop) if b > a else None
+        head = f"  {s[:-4]:9s} разлок {e['day']:%d.%m}, {e['share']:5.1f}% обращения"
+        if r is None:
+            print(f"{head}: " + ("открыта сегодня" if b == a else "не берём, перп моложе 30 дней"))
+            continue
+        busy[s] = e["b"]
+        h = hedge(px, fund, a, r["end"])
+        done = r["how"] == "стоп" or e["b"] <= today
+        if done:
+            rows.append(dict(e, end=r["end"], net=r["net"], tot=r["net"] + h))
+        print(f"{head}: {r['net'] + h:+.1%} (шорт {r['net']:+.1%}, хедж {h:+.1%}; "
+              f"{r['how'] if done else 'открыта'})")
+    soon = [e for e in ev if e["a"] > today]
+    if soon:
+        print("  скоро: " + ", ".join(f"{e['sym'][:-4]} вход {e['a']:%d.%m}" for e in soon[:12]))
+    if not rows:
+        print("закрытых сделок пока нет")
+        return
+    t = pd.DataFrame(rows).sort_values("end")
+    eq = (1 + 0.05 * t["tot"]).cumprod()
+    dd = float((1 - eq / eq.cummax().clip(lower=1.0)).max())
+    print(f"закрыто {len(t)}: с хеджем в среднем {t['tot'].mean():+.2%}, медиана "
+          f"{t['tot'].median():+.2%}, в плюсе {(t['tot'] > 0).mean():.0%}; один шорт "
+          f"{t['net'].mean():+.2%}; по 5% на сделку {eq.iloc[-1] - 1:+.1%}, просадка {dd:.1%}")
+    if dd >= 0.15:
+        print("ДОСРОЧНО ЗАКРЫТЬ: просадка 15%")
+    elif len(t) >= FWD_N or today >= FWD_END:
+        print(f"ИТОГ: {'живо' if t['tot'].mean() >= FWD_MIN else 'закрыто'} (нужно ≥ "
+              f"{FWD_MIN:.2%})")
+    else:
+        print(f"итог — на {FWD_N} сделках или {FWD_END:%d.%m.%Y}")
+
+
 def selftest() -> None:
     d = dict(unlockEvents=[
         dict(timestamp=0, cliffAllocations=[dict(category="airdrop", amount=100.0)],
@@ -288,16 +447,21 @@ def selftest() -> None:
     assert r["how"] == "стоп" and np.isclose(r["gross"], 1 - 1.3 * 1.01)
     assert np.isclose(r["fund"], 0.006), "фандинг — по день стопа"
     assert short(px, fu, ix[10], ix[19], 0.30) is None, "перп моложе 30 дней"
+    up = pd.DataFrame(dict(o=np.linspace(100, 179, 80)), index=ix)
+    h = hedge({"ETHUSDT": up}, {"ETHUSDT": fu}, ix[40], ix[49])
+    assert np.isclose(h, 149 / 140 - 1 - 0.009 - HCOST), "лонг корзины платит фандинг"
     print("самопроверка — OK")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for c in ("events", "run", "selftest"):
+    cmds = {"events": cmd_events, "run": cmd_run, "hedged": cmd_hedged, "forward": cmd_forward,
+            "selftest": lambda _a: selftest()}
+    for c in cmds:
         sub.add_parser(c)
     a = ap.parse_args()
-    {"events": cmd_events, "run": cmd_run, "selftest": lambda _a: selftest()}[a.cmd](a)
+    cmds[a.cmd](a)
 
 
 if __name__ == "__main__":
