@@ -391,11 +391,27 @@ def test_entry_slip_rule():
 
 class _PlaceEx:
     """Фейковая биржа для пути постановки: markets/market/price_to_precision + сценарий
-    create_order. created — журнал вызовов."""
+    create_order. created — журнал вызовов. Плечо по умолчанию как на демо-счёте BingX: 20x;
+    lev_mode: ok / ignore (приняла, но не сменила) / refuse / down (нет сети)."""
     def __init__(self, behaviour):
         self.behaviour = behaviour
         self.created = []
         self.markets = {"GGG/USDT:USDT": {}}
+        self.lev = {"LONG": 20, "SHORT": 20}
+        self.lev_sets = []                              # (сторона, плечо, сколько ордеров уже ушло)
+        self.lev_mode = "ok"
+
+    def fetch_leverage(self, symbol):
+        if self.lev_mode == "down":
+            raise TimeoutError("нет сети")
+        return {"longLeverage": self.lev["LONG"], "shortLeverage": self.lev["SHORT"]}
+
+    def set_leverage(self, x, symbol, params=None):
+        if self.lev_mode == "refuse":
+            raise RuntimeError("80014 leverage rejected")
+        self.lev_sets.append((params["side"], x, len(self.created)))
+        if self.lev_mode != "ignore":
+            self.lev[params["side"]] = x
 
     def fetch_balance(self):
         return {"info": {"data": [{"asset": "VST", "equity": "100000"}]},
@@ -415,12 +431,12 @@ class _PlaceEx:
         return []
 
 
-def _seed_place(sid=941):
+def _seed_place(sid=941, side="LONG", stop=98):
     from app import db, runtime
     db.execute(
         "INSERT INTO signals(id, symbol, side, timeframe, entry, stop, risk_reward, "
         "confidence, snapshot_json, status, created_at) VALUES "
-        f"({sid},'GGG/USDT:USDT','LONG','1h',100,98,2.0,0.7,'{{}}','open',"
+        f"({sid},'GGG/USDT:USDT','{side}','1h',100,{stop},2.0,0.7,'{{}}','open',"
         "'2026-10-05T01:00:00+00:00')")
     runtime.set_executor_since("2026-10-05T00:00:00+00:00")
 
@@ -1051,6 +1067,110 @@ def test_fill_stamps_execution_version(fresh_db, monkeypatch):
     row = db.query_one("SELECT state, execution_version FROM executor_orders "
                        "WHERE signal_id=1011")
     assert (row["state"], row["execution_version"]) == ("filled", ex.EXECUTION_VERSION)
+
+
+# ───────────────────────── плечо 1x (e6, 25.12.2026) ─────────────────────────
+
+@pytest.mark.parametrize("side, stop, other", [("LONG", 98, "SHORT"), ("SHORT", 102, "LONG")])
+def test_entry_gets_one_x_right_after_the_order(fresh_db, monkeypatch, side, stop, other):
+    """С биржевыми 20x позицию ликвидировало раньше стопа. Плечо — после ордера: быстрый путь
+    не ждёт лишних запросов, а ждущему триггеру биржа меняет плечо вместе с настройкой."""
+    from app import runtime
+    from app.v2 import bingx_executor as ex
+    fake = _PlaceEx(lambda f, p: {"id": "T9"})
+    _seed_place(1020, side, stop)
+    _patch_net(monkeypatch, ex, fake)
+    runtime.set_value("executor_enabled", "1")
+    out = ex.place_fresh()
+    assert fake.lev_sets == [(side, 1, 1)]                     # один раз, ордер уже ушёл
+    assert fake.lev == {side: 1, other: 20}                    # другую сторону не трогаем
+    assert len(out) == 1 and "триггер-маркет" in out[0]
+    ex.reconcile()
+    assert len(fake.lev_sets) == 1
+
+
+def test_entry_keeps_leverage_that_is_already_one(fresh_db, monkeypatch):
+    from app.v2 import bingx_executor as ex
+    fake = _PlaceEx(lambda f, p: {"id": "T10"})
+    fake.lev["LONG"] = 1
+    _seed_place(1021)
+    _patch_net(monkeypatch, ex, fake)
+    assert not any("плеч" in x for x in ex.reconcile())
+    assert len(fake.created) == 1 and fake.lev_sets == []
+
+
+@pytest.mark.parametrize("mode, kind", [("refuse", "RuntimeError"), ("ignore", "RuntimeError"),
+                                        ("down", "TimeoutError")])
+def test_leverage_failure_keeps_the_entry_and_warns_once(fresh_db, monkeypatch, mode, kind):
+    """Плечо не подтвердилось — вход уже стоит и остаётся под учётом; предупреждение одно."""
+    from app import db
+    from app.v2 import bingx_executor as ex
+    fake = _PlaceEx(lambda f, p: {"id": "T11"})
+    fake.lev_mode = mode
+    _seed_place(1022)
+    _patch_net(monkeypatch, ex, fake)
+    out = ex.reconcile()
+    row = db.query_one("SELECT state, order_id FROM executor_orders WHERE signal_id=1022")
+    assert (row["state"], row["order_id"]) == ("placed", "T11")
+    warn = [x for x in out if "плечо 1x не подтвердилось" in x]
+    assert len(warn) == 1 and "#1022 GGG/USDT:USDT LONG" in warn[0] and kind in warn[0]
+    assert not any("плеч" in x for x in ex.reconcile()) and len(fake.created) == 1
+
+
+def _seed_filled_order(monkeypatch, ex_mod, sid, note=None):
+    from app import db
+    _seed_place(sid)
+    db.execute(
+        "INSERT INTO executor_orders(signal_id, symbol, side, qty, entry_px, stop_px, "
+        "client_id, state, note, created_at, order_id) VALUES "
+        "(?,'GGG/USDT:USDT','LONG',5,100,98,?,'placed',?,'2026-10-05T01:00:00+00:00','O1')",
+        (sid, f"rsiE{sid}", note))
+    monkeypatch.setattr(ex_mod, "_entry_order", lambda e, t: {"id": "O1", "status": "closed",
+                                                              "filled": 5, "average": 100.1})
+
+
+def test_fill_at_twenty_x_is_fixed_after_the_stop(fresh_db, monkeypatch):
+    """Вход поставила старая версия или при постановке не было сети: после филла плечо 1x.
+    Аварийный стоп — раньше плеча: без него позиция не защищена вовсе."""
+    from app import db
+    from app.v2 import bingx_executor as ex
+    _seed_filled_order(monkeypatch, ex, 1023, "стоп отложен до филла")
+    fake = _PlaceEx(lambda f, p: {"id": "S1"})
+    out: list[str] = []
+    ex._sync_fill_states(fake, out)
+    assert fake.created[0]["stopLossPrice"] == 98.0
+    assert fake.lev_sets == [("LONG", 1, 1)] and fake.lev == {"LONG": 1, "SHORT": 20}
+    assert sum("позиция открылась не с 1x" in x for x in out) == 1
+    assert db.query_one("SELECT note FROM executor_orders WHERE signal_id=1023")["note"] == "sl:S1"
+
+
+def test_fill_at_one_x_is_silent(fresh_db, monkeypatch):
+    from app.v2 import bingx_executor as ex
+    _seed_filled_order(monkeypatch, ex, 1024)
+    fake = _PlaceEx(lambda f, p: {"id": "S2"})
+    fake.lev["LONG"] = 1
+    out: list[str] = []
+    ex._sync_fill_states(fake, out)
+    assert fake.lev_sets == [] and not any("1x" in x for x in out)
+
+
+def test_leverage_failure_after_fill_keeps_the_position(fresh_db, monkeypatch):
+    from app import db
+    from app.v2 import bingx_executor as ex
+    _seed_filled_order(monkeypatch, ex, 1025)
+    fake = _PlaceEx(lambda f, p: {"id": "S3"})
+    fake.lev_mode = "down"
+    out: list[str] = []
+    ex._sync_fill_states(fake, out)
+    assert db.query_one("SELECT state FROM executor_orders WHERE signal_id=1025")["state"] \
+        == "filled"
+    assert sum("плечо 1x не подтвердилось" in x for x in out) == 1
+
+
+def test_every_execution_version_has_a_name():
+    """Недельный отчёт подписывает версии по словарю: новая без подписи вышла бы как «?»."""
+    from app.v2 import bingx_executor as ex
+    assert ex.EXECUTION_VERSION == list(ex.EXECUTION_VERSIONS)[-1]
 
 
 def test_execution_report_prefill_is_own_category(fresh_db):
