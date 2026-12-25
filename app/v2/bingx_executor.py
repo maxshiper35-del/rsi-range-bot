@@ -24,6 +24,8 @@
 Трейл, который биржа отклонила при живой позиции (статус FAILED), ставится заново тем же
 путём — до трёх отказов на сигнал, пауза 5 минут; дальше позицию ведёт почасовой стоп за
 трейлом журнала (10.11.2026, миграция 034).
+Плечо 1x (25.12.2026, версия e6): с биржевыми по умолчанию изолированными 20x позицию
+ликвидировало на ~4% хода, и стоп дальше этого не срабатывал (app/v2/demo_leverage.py).
 Ошибка слежения executor-против-журнала — измеряемая величина, не скрытая.
 
 БЕЗОПАСНОСТЬ. Sandbox (VST) ЗАХАРДКОЖЕН — v1 физически не умеет торговать реальные
@@ -47,6 +49,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from app import clock, db, runtime
+from app.v2 import demo_leverage
 
 # клиентские id: rsiE<sid> — вход; аварийный стоп прикреплён к входу (BingX создаёт
 # его при филле сам, отдельного client_id у него нет)
@@ -55,14 +58,16 @@ _ENTRY_PREFIX = "rsiE"
 # Версия исполнения (миграция 028): пишется в executor_orders при постановке и при филле —
 # проверка вперёд сравнивает сделки ОДНОЙ механики. История — в миграции 028:
 # e1 лимитка · e2 TRIGGER_MARKET · e3 почасовой стоп за трейлом · e4 нативный трейл, опрос
-# BingX · e5 активация трейла по стриму Bybit + постановка входа сразу после записи сигнала.
-EXECUTION_VERSION = "e5"
+# BingX · e5 активация трейла по стриму Bybit + постановка входа сразу после записи сигнала ·
+# e6 (25.12.2026) плечо 1x вместо биржевых 20x: стоп срабатывает раньше ликвидации.
+EXECUTION_VERSION = "e6"
 EXECUTION_VERSIONS = {
     "e1": "лимитный вход, выход по рынку после журнала",
     "e2": "вход по касанию (TRIGGER_MARKET), выход по рынку после журнала",
     "e3": "стоп на бирже за трейлом журнала раз в такт",
     "e4": "нативный трейл, активация опросом BingX",
     "e5": "нативный трейл, активация по стриму Bybit",
+    "e6": "как e5, но плечо 1x вместо 20x",
 }
 
 # Замки сигналов (30.10.2026): стрим-активация трейла и быстрая постановка входа идут из
@@ -473,6 +478,19 @@ def reconcile() -> list[str]:
     return report
 
 
+def _one_x(ex, sid: int, symbol: str, side: str, report: list[str]) -> bool:
+    """Плечо 1x стороне символа. -> пришлось ли менять. Зовётся сразу ПОСЛЕ постановки входа
+    (ждущему триггеру плечо меняется вместе с настройкой, а до ордера это 1–2 лишние секунды,
+    за которые цена касается entry) и ещё раз после филла: что не вышло тогда, чинится здесь.
+    Сбой сделку не останавливает: близкий стоп успевает и при 20x."""
+    try:
+        return demo_leverage.ensure(ex, symbol, side)
+    except Exception as e:                              # noqa: BLE001 — сеть/биржа
+        report.append(f"⚠️ #{sid} {symbol} {side}: плечо 1x не подтвердилось "
+                      f"({type(e).__name__}) — стоп дальше 4% может не успеть до ликвидации")
+        return False
+
+
 def _place_entry(ex, sid: int, r, balance: float, report: list[str],
                  require_unfilled: bool = False) -> None:
     """Поставить вход сигнала: TRIGGER_MARKET по касанию entry с прикреплённым аварийным
@@ -570,6 +588,7 @@ def _place_entry(ex, sid: int, r, balance: float, report: list[str],
                   f"триггер-маркет {qty:g} @ {r['entry']:g}, "
                   + (f"стоп {r['stop']:g} довешу при филле (VST)" if deferred_sl
                      else f"стоп {r['stop']:g} (VST)"))
+    _one_x(ex, sid, r["symbol"], r["side"], report)
 
 
 def place_fresh() -> list[str]:
@@ -1501,6 +1520,9 @@ def _sync_fill_states(ex, report: list[str]) -> None:
             report.append(f"✅ #{t['signal_id']} {t['symbol']}: вход исполнен на BingX")
             if (t["note"] or "").startswith("стоп отложен"):
                 _place_deferred_stop(ex, t, report)
+            if _one_x(ex, t["signal_id"], t["symbol"], t["side"], report):
+                report.append(f"🔧 #{t['signal_id']} {t['symbol']}: позиция открылась не с 1x — "
+                              "исправил, залог биржа добавила")
         elif status == "canceled":
             if filled > 0:
                 # частичный филл снятого извне ордера: не осиротить исполненную часть

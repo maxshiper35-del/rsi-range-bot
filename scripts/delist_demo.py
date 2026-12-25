@@ -12,7 +12,9 @@
 События берутся из events.jsonl сборщика №30 (scripts/delist_forward.py) — своей ленты
 у скрипта нет. По каждому событию ровно одна сделка:
   вход   — рыночный шорт в первый час, который начинается не раньше 60 минут после
-           публикации (то же время, что у бумажного варианта); объём NOTIONAL_VST без плеча;
+           публикации (то же время, что у бумажного варианта); объём NOTIONAL_VST без плеча:
+           перед ордером шорту ставится 1x (app/v2/demo_leverage.py), биржа не подтвердила —
+           не входим;
   стоп   — +30% от цены входа, отдельным ордером биржи сразу после входа;
   выход  — по рынку в 00:00 UTC даты делистинга.
 
@@ -46,6 +48,7 @@ import time
 from datetime import datetime, timezone
 
 from app.v2 import demo_ledger as L
+from app.v2 import demo_leverage
 
 NOTIONAL_VST = 150.0        # объём сделки: как депозит владельца, без плеча
 STOP_UP = 0.30              # стоп: +30% от цены входа (правило №28)
@@ -306,11 +309,25 @@ def _raw_exit(ex, row: dict) -> tuple[float | None, float, int | None]:
     return px, fee, ts
 
 
+def closed_by(ex, row: dict, default: str) -> str:
+    """Кто закрыл позицию, если не скрипт. Ликвидация видна только в истории дохода
+    (INSURANCE_CLEAR): у HEI 08.12 закрывающий ордер выглядел обычным лимитным, а список
+    принудительных ордеров (forceOrders) демо-биржа отдала пустым."""
+    try:
+        res = ex.swapV2PrivateGetUserIncome({
+            "symbol": market_id(row["symbol"]), "incomeType": "INSURANCE_CLEAR",
+            "startTime": int(row.get("entry_ts") or row["t_in"]), "endTime": now_ms(),
+            "limit": 100})
+        return "ликвидация" if res.get("data") else default
+    except Exception:                                   # noqa: BLE001 — итог важнее подписи
+        return f"{default}; причину биржа не отдала"
+
+
 def settle_delisted(ex, row: dict) -> None:
-    """Перп снят с BingX раньше нашего выхода (HEI — через 2 часа после входа, MOVR — через
-    6 суток): биржа сама закрыла позицию и сняла стоп. Ордеров не шлём — записываем итог."""
+    """Перп снят с BingX раньше нашего выхода (MOVR 14.12 — через 6 суток после входа): биржа
+    сама закрыла позицию и сняла стоп. Ордеров не шлём — записываем итог."""
     px, fee, ts = _raw_exit(ex, row)
-    finalize(ex, row, px, fee, "перп снят с BingX", exit_ts=ts)
+    finalize(ex, row, px, fee, closed_by(ex, row, "перп снят с BingX"), exit_ts=ts)
 
 
 def gone(ex, row: dict) -> bool:
@@ -355,6 +372,7 @@ def enter(ex, row: dict, state: dict) -> None:
     if qty <= 0 or qty < min_amt or qty * px < min_cost:
         row.update(state="skipped", note="объём ниже минимума биржи")
         return log(row, row["note"])
+    demo_leverage.ensure(ex, sym, "SHORT")              # не вышло — исключение, ордера не будет
     # учёт ДО ордера: сбой после отправки не оставит позицию без хозяина
     row.update(state="entering", symbol=sym, qty=qty, client_id=client_id(row))
     L.save(state)
@@ -411,7 +429,7 @@ def check_open(ex, row: dict) -> None:
     elif pos < float(row["qty"]) * 0.02:
         if status == "open":
             _cancel_own(ex, row["stop_id"], row["symbol"])
-        finalize(ex, row, None, 0.0, "закрыта вне скрипта")
+        finalize(ex, row, None, 0.0, closed_by(ex, row, "закрыта вне скрипта"))
     elif status in ("canceled", "cancelled", "expired", "rejected"):
         row["stop_id"] = _place_stop(ex, row)           # стоп сняли извне — вернуть
         log(row, "стоп был снят вне скрипта — поставлен заново")
@@ -429,7 +447,7 @@ def exit_by_time(ex, row: dict) -> None:
     if o:
         finalize(ex, row, o.get("average"), _fee(o), "время")
     else:
-        finalize(ex, row, None, 0.0, "закрыта вне скрипта")
+        finalize(ex, row, None, 0.0, closed_by(ex, row, "закрыта вне скрипта"))
 
 
 # ───────────────────────── сторож ─────────────────────────
@@ -593,8 +611,8 @@ def cmd_check(_a) -> None:
 
 
 def selftest(ex, symbol: str, notional: float = SELFTEST_VST) -> dict:
-    """Пробный круг теми же вызовами, что и боевой путь: шорт → стоп +30% → снять свой стоп →
-    закрыть. Работает только со своими id; что бы ни случилось, закрывает открытое собой.
+    """Пробный круг теми же вызовами, что и боевой путь: плечо 1x → шорт → стоп +30% → снять свой
+    стоп → закрыть. Работает только со своими id; что бы ни случилось, закрывает открытое собой.
     На время круга держит замок такта и пишет позицию в учёт (executor не примет за сироту)."""
     lock = open(L.root() / ".demo.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -612,6 +630,8 @@ def selftest(ex, symbol: str, notional: float = SELFTEST_VST) -> dict:
     L.save(state)
     out: dict = {"symbol": symbol, "qty": qty}
     try:
+        demo_leverage.ensure(ex, symbol, "SHORT")
+        out["плечо"] = demo_leverage.current(ex, symbol, "SHORT")
         o = _filled(ex, ex.create_order(symbol, "market", "sell", qty, None, params={
             "positionSide": "SHORT", "clientOrderID": row["client_id"]}), symbol)
         row.update(entry_px=float(o.get("average") or px), entry_fee=_fee(o),
@@ -622,6 +642,10 @@ def selftest(ex, symbol: str, notional: float = SELFTEST_VST) -> dict:
         out["стоп"] = row["stop_px"]
         out["статус стопа"] = _status(ex, row["stop_id"], symbol)[0]
         out["позиция видна"] = short_qty(ex, symbol) >= qty * 0.98
+        # цену ликвидации ccxt не передаёт — берём из сырого ответа; она обязана быть выше стопа
+        out["ликвидация по бирже"] = next(((p.get("info") or {}).get("liquidationPrice")
+                                           for p in ex.fetch_positions([symbol])
+                                           if (p.get("side") or "").upper() == "SHORT"), None)
     finally:
         if row.get("stop_id"):
             _cancel_own(ex, row["stop_id"], symbol)
