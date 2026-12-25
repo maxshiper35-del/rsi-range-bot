@@ -109,6 +109,12 @@ def short(px: pd.DataFrame, fund: pd.Series, t_in: pd.Timestamp, hold: int, slip
     w = px.iloc[i:j]
     if not len(w):
         return None
+    # Перерыв в торгах больше суток — перп закрыт, позиция закрыта вместе с ним. Новый перп той же
+    # монеты (AERGO, апрель 2025) к этой сделке не относится.
+    gap = np.flatnonzero(np.diff(w.index.to_numpy()) > np.timedelta64(24, "h"))
+    if len(gap):
+        w = w.iloc[:gap[0] + 1]
+    cut = bool(len(gap)) or t_out - w.index[-1] > DAY
     entry = w["open"].iloc[0]
     end_t, how = None, ""
     if stop is not None:
@@ -123,7 +129,7 @@ def short(px: pd.DataFrame, fund: pd.Series, t_in: pd.Timestamp, hold: int, slip
             else:
                 exit_px = max(bar["open"], lvl) * 1.01
     if end_t is None:
-        if j < len(px) and px.index[j] - t_out <= pd.Timedelta(hours=3):
+        if not cut and j < len(px) and px.index[j] - t_out <= pd.Timedelta(hours=3):
             end_t, exit_px, how = px.index[j], px["open"].iloc[j], "время"
         else:
             end_t, exit_px, how = w.index[-1], w["close"].iloc[-1], "перп закрыт"
@@ -246,6 +252,9 @@ def selftest() -> None:
     assert r["how"] == "стоп" and r["t_exit"] == ix[100] and math.isclose(r["gross"], -(1.3 * 1.01 - 1))  # noqa: E501
     r = short(px.iloc[:500], fu, ix[24], 60, 0.001, 0.30)
     assert r["how"] == "перп закрыт" and r["t_exit"] == ix[499]
+    h = pd.concat([px.iloc[:500], px.iloc[700:] * [5, 5, 5, 5, 1]])
+    r = short(h, fu, ix[24], 60, 0.001, 0.30)
+    assert r["how"] == "перп закрыт" and r["t_exit"] == ix[499], "перерыв в торгах — конец сделки"
     assert short(px.iloc[200:], fu, ix[24], 60, 0.001, 0.30) is None, "нет цены входа — нет сделки"
     print("самопроверка — OK")
 

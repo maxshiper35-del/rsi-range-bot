@@ -5,10 +5,13 @@
   .venv/bin/python -m scripts.perp_daily_fetch
   .venv/bin/python -m scripts.measure_funding_basket selftest
   .venv/bin/python -m scripts.measure_funding_basket run
+  .venv/bin/python -m scripts.measure_funding_basket forward
 
 run — 30 самых торгуемых перпов, сигнал — средний фандинг за 3 дня, 10 на 10, веса обратно
       волатильности, семь недельных частей; рынок, альфа, семь пунктов критерия; вторая гипотеза —
       книга из №31 и №32.
+forward — проверка вперёд №32-В с 1 декабря 2026: докачивает вышедшие месяцы и считает то же правило
+      (docs/measurements/2026-12-25-funding-basket-forward.md). RULE заморожено до её конца.
 """
 from __future__ import annotations
 
@@ -19,9 +22,11 @@ from dataclasses import dataclass, replace
 import numpy as np
 import pandas as pd
 
+from scripts import binance_metrics_fetch as bf
 from scripts import measure_trend_basket as tb
 from scripts.measure_listing_short import ffile
 from scripts.measure_trend_btceth import FEE, SLIP, block_ci, fmt, stats
+from scripts.perp_daily_fetch import dfile
 
 D0, D1 = tb.D0, tb.D1
 MIN_LIVE, MIN_MOVE, VOL_WIN = 90, 0.005, 30
@@ -29,6 +34,7 @@ PERIODS = (("P1", "2021-01-01", "2022-12-31"), ("P2", "2023-01-01", "2024-12-31"
            ("P3 — главный", "2025-01-01", "2026-11-30"))
 FULL = ("вся история", "2021-01-01", "2026-11-30")
 BOOK_VOL, BOOK_CAP, BOOK_WIN = 0.10, 5.0, 90
+FWD, FWD_DD, FWD_REPS = pd.Timestamp("2026-12-01"), 0.20, 300
 
 
 @dataclass(frozen=True)
@@ -46,7 +52,7 @@ RULE = Rule()
 def fund_raw(s: str, idx: pd.DatetimeIndex) -> np.ndarray:
     """Фандинг за сутки, NaN — ставки нет (в отличие от №31, где пусто = значение по умолчанию)."""
     parts = []
-    for ym in pd.period_range(D0, D1, freq="M").strftime("%Y-%m"):
+    for ym in pd.period_range(idx[0], idx[-1], freq="M").strftime("%Y-%m"):
         p = ffile(s, ym)
         if p.exists():
             x = pd.read_csv(p)
@@ -109,8 +115,9 @@ def sides(sig: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
     return lo, hi
 
 
-def weights(p: dict, x: dict, t: int, r: Rule) -> tuple[np.ndarray, np.ndarray]:
-    """Веса на сутки t по данным закрытия t−1; второе — вселенная поровну (рынок)."""
+def weights(p: dict, x: dict, t: int, r: Rule, rng=None) -> tuple[np.ndarray, np.ndarray]:
+    """Веса на сутки t по данным закрытия t−1; второе — вселенная поровну (рынок). С rng сигнал
+    перемешан между монетами — плацебо."""
     k = t - 1
     f3 = p["f"][:, k - r.win + 1:k + 1]
     ok = (x["live"][:, k] & np.isfinite(p["o"][:, t]) & (x["age"][:, k] >= MIN_LIVE)
@@ -121,6 +128,8 @@ def weights(p: dict, x: dict, t: int, r: Rule) -> tuple[np.ndarray, np.ndarray]:
     if len(j) < 2 * r.side:
         return w, m
     sig = np.round(f3[j].mean(axis=1), 9)
+    if rng is not None:
+        sig = rng.permutation(sig)
     inv = 1 / x["vol"][j, k]
     lo, hi = sides(sig, r.side)
     w[j] = 0.5 * lo * inv / (lo * inv).sum() - 0.5 * hi * inv / (hi * inv).sum()
@@ -128,7 +137,7 @@ def weights(p: dict, x: dict, t: int, r: Rule) -> tuple[np.ndarray, np.ndarray]:
     return w, m
 
 
-def simulate(p: dict, x: dict, r: Rule, t0: int, market: bool = False) -> dict:
+def simulate(p: dict, x: dict, r: Rule, t0: int, market: bool = False, rng=None) -> dict:
     """Дневные ряды портфеля: цена, фандинг, издержки (части — в свой день недели), вклад монет."""
     o, c = p["o"], p["c"]
     n, T = o.shape
@@ -146,7 +155,7 @@ def simulate(p: dict, x: dict, r: Rule, t0: int, market: bool = False) -> dict:
             if (t - t0 - h) % r.hold == 0:
                 eq = max(base + pnl, 1e-9)
                 have = q * last / eq
-                w, m = weights(p, x, t, r)
+                w, m = weights(p, x, t, r, rng)
                 w = m if market else w
                 turn = np.abs(w - have)
                 cost[h, t] = fee = turn.sum() * r.cost
@@ -300,6 +309,58 @@ def cmd_run(_a) -> None:
               f"{fmt(stats(v[z3]))}")
 
 
+def forward_fetch(end: str) -> None:
+    """Месяцы с 2026-12 по end для всех перпов, включая новые и открытые заново."""
+    bf.cmd_symbols(None)
+    bf.cmd_index(None)
+    calls = []
+    for s in bf.usdt_perps():
+        days = bf.index(s)
+        if not days:
+            continue
+        a = FWD.strftime("%Y-%m") if (dfile(s, "x").parent).exists() else min(days)[:7]
+        for ym in pd.period_range(a, end, freq="M").strftime("%Y-%m"):
+            calls.append(lambda s=s, ym=ym: bf.fetch(
+                f"{bf.HOST}/monthly/klines/{s}/1d/{s}-1d-{ym}.zip", dfile(s, ym)))
+            calls.append(lambda s=s, ym=ym: bf.fetch(
+                f"{bf.HOST}/monthly/fundingRate/{s}/{s}-fundingRate-{ym}.zip", ffile(s, ym)))
+    bf.run_calls(calls)
+
+
+def cmd_forward(_a) -> None:
+    last = (pd.Timestamp.now("UTC").tz_localize(None) - pd.Timedelta(days=3)).to_period("M") - 1
+    if last < FWD.to_period("M"):
+        print(f"месячных файлов за {FWD:%m.%Y} ещё нет: Binance выкладывает их в первые числа "
+              f"следующего месяца")
+        return
+    forward_fetch(str(last))
+    tb.D1 = last.end_time.floor("D")                       # tb.load читает месяцы до tb.D1
+    idx = pd.date_range(D0, tb.D1, freq="D")
+    p = panel(idx)
+    x = features(p)
+    q = idx >= FWD
+    t0 = int(np.flatnonzero(idx == FULL[1])[0])
+    sm = simulate(p, x, RULE, t0)
+    mk = simulate(p, x, replace(RULE, cost=0.0), t0, market=True)
+    S, M = pd.Series(sm["net"], index=idx)[q], pd.Series(mk["net"], index=idx)[q]
+    st, (a, b) = stats(S), alpha(S, M)
+    f0 = int(np.flatnonzero(q)[0]) - RULE.hold              # плацебо стартует за неделю
+    fake = np.array([simulate(p, x, RULE, f0, rng=np.random.default_rng(i))["net"][q].sum()
+                     for i in range(FWD_REPS)])
+    print(f"№32-В, {FWD:%d.%m.%Y} … {tb.D1:%d.%m.%Y}: {fmt(st)}")
+    print(f"  цена {sm['price'][q].sum():+.1%}, фандинг {sm['fund'][q].sum():+.1%}, издержки "
+          f"{-sm['cost'][q].sum():+.1%}; рынок {stats(M)['total']:+.1%}; альфа {a:+.1%} в год, "
+          f"бета {b:+.2f}")
+    print(f"  лучше перемешанных: {(S.sum() > fake).mean():.0%} (для «живо» нужно 90%)")
+    by = pd.Series(sm["coin"][:, q].sum(1), index=p["names"]).sort_values()
+    print("  худшие: " + ", ".join(f"{k[:-4]} {v:+.1%}" for k, v in by.head(4).items())
+          + "; лучшие: " + ", ".join(f"{k[:-4]} {v:+.1%}" for k, v in by.tail(4)[::-1].items()))
+    for ym, v in S.groupby(S.index.strftime("%Y-%m")):
+        print(f"  {ym}: {stats(v)['total']:+.1%}")
+    print("  ДОСРОЧНО ЗАКРЫТЬ: просадка дошла до 20%" if st["dd"] >= FWD_DD else
+          f"  просадка {st['dd']:.1%} при пороге {FWD_DD:.0%} — продолжаем")
+
+
 def selftest() -> None:
     # 1. Доли при равных ставках.
     lo, hi = sides(np.array([3.0, 1, 1, 1, 0]), 2)
@@ -351,12 +412,10 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("run")
+    sub.add_parser("forward")
     sub.add_parser("selftest")
     a = ap.parse_args()
-    if a.cmd == "selftest":
-        selftest()
-    else:
-        cmd_run(a)
+    {"run": cmd_run, "forward": cmd_forward, "selftest": lambda _a: selftest()}[a.cmd](a)
 
 
 if __name__ == "__main__":
