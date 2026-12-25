@@ -47,6 +47,11 @@ class FakeEx:
         self.raw_fills: list = []
         self.raw_calls: list = []
         self.raw_fail = False
+        self.lev = {"LONG": 20, "SHORT": 20}            # как по умолчанию на демо-счёте BingX
+        self.lev_sets: list = []                        # (сторона, плечо, сколько ордеров уже ушло)
+        self.lev_mode = "ok"                            # ok / ignore / refuse / blind
+        self.income: list = []
+        self.income_fail = False
 
     def market(self, s):
         return self.markets[s]
@@ -104,6 +109,34 @@ class FakeEx:
         if self.raw_fail:
             raise TimeoutError("сеть")
         return {"code": 0, "data": {"fill_orders": list(self.raw_fills)}}
+
+    def fetch_leverage(self, symbol):
+        if self.lev_mode == "blind" and self.lev_sets:
+            raise TimeoutError("сеть")                  # смена прошла, перечитать не вышло
+        return {"longLeverage": self.lev["LONG"], "shortLeverage": self.lev["SHORT"]}
+
+    def set_leverage(self, x, symbol, params=None):
+        if self.lev_mode == "refuse":
+            raise RuntimeError("80014 leverage rejected")
+        self.lev_sets.append((params["side"], x, len(self.sent)))
+        if self.lev_mode != "ignore":
+            self.lev[params["side"]] = x
+
+    def swapV2PrivateGetUserIncome(self, params):               # noqa: N802 — имя как в ccxt
+        assert params["incomeType"] == "INSURANCE_CLEAR" and params["symbol"] == "EPIC-USDT"
+        if self.income_fail:
+            raise TimeoutError("сеть")
+        return {"code": 0, "data": list(self.income)}
+
+    def liquidate(self, px):
+        """Биржа ликвидировала шорт: позиции нет, стоп снят, в доходе — INSURANCE_CLEAR."""
+        for o in self.orders.values():
+            if o["status"] == "open":
+                o["status"] = "canceled"
+        self.pos[(SYM, "SHORT")] = 0.0
+        self.trades.append({"side": "buy", "price": px, "timestamp": dd.now_ms(),
+                            "fee": {"cost": 0.08}, "info": {"positionSide": "SHORT"}})
+        self.income = [{"incomeType": "INSURANCE_CLEAR", "info": "Liquidation", "income": "-7.41"}]
 
     def delist(self, symbol, fills):
         """BingX снял перп: рынка в списке больше нет, позицию биржа закрыла сама."""
@@ -606,3 +639,173 @@ def test_delisted_perp_at_exit_time_sends_no_orders(env):
 def test_market_id():
     assert dd.market_id("MOVR/USDT:USDT") == "MOVR-USDT"
     assert dd.market_id("1000PEPE/USDT:USDT") == "1000PEPE-USDT"
+
+
+# ───────────────────────── плечо 1x и ликвидация (поправка 25.12) ─────────────────────────
+
+def test_short_leverage_is_one_before_the_order(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    row = only(run(ex, sleep)[0])
+    assert ex.lev_sets == [("SHORT", 1, 0)]             # до первого ордера и только шорт
+    assert ex.lev == {"LONG": 20, "SHORT": 1}
+    assert row["state"] == "open" and row["lev_before"] == 20
+
+
+@pytest.mark.parametrize("mode", ["ignore", "refuse"])
+def test_no_entry_without_confirmed_leverage(env, mode):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    ex.lev_mode = mode                                  # биржа промолчала или отказала
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "pending" and "RuntimeError" in row["last_error"] and not ex.sent
+    assert L.open_positions() == [] and "сбой шага" in clock.sent[-1]
+    clock.t = T_IN + dd.GRACE_MS + 1_000
+    assert only(run(ex, sleep)[0])["state"] == "skipped" and not ex.sent
+
+
+def test_retry_after_blind_change_remembers_real_leverage(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    ex.lev_mode = "blind"
+    assert only(run(ex, sleep)[0])["state"] == "pending" and not ex.sent
+    ex.lev_mode = "ok"
+    clock.t = T_IN + 60_000                             # плечо уже 1x — входим, прежнее помним
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "open" and row["lev_before"] == 20
+    clock.t = T_OUT
+    run(ex, sleep)
+    assert ex.lev["SHORT"] == 20
+
+
+def test_leverage_comes_back_after_the_trade(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    stop_id = only(run(ex, sleep)[0])["stop_id"]
+    clock.t = T_IN + 6 * 60_000
+    ex.trigger_stop(stop_id, 2.6)
+    assert only(run(ex, sleep)[0])["how"] == "стоп" and ex.lev["SHORT"] == 20
+    n = len(ex.lev_sets)
+    clock.t += 60_000
+    run(ex, sleep)                                      # закрытую сделку больше не трогаем
+    assert len(ex.lev_sets) == n
+
+
+def test_leverage_already_one_is_not_touched(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    ex.lev["SHORT"] = 1
+    assert "lev_before" not in only(run(ex, sleep)[0])
+    clock.t = T_OUT
+    assert only(run(ex, sleep)[0])["state"] == "closed" and ex.lev_sets == []
+
+
+def test_leverage_is_not_raised_under_someone_elses_short(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    run(ex, sleep)
+    ex.pos[(SYM, "SHORT")] += 40.0                      # executor открыл свой шорт той же монеты
+    clock.t = T_OUT
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "closed" and ex.pos[(SYM, "SHORT")] == 40.0
+    assert ex.lev["SHORT"] == 1 and "осталось 1x, было 20x" in clock.sent[-1]
+
+
+def test_failed_leverage_return_does_not_break_the_tick(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    run(ex, sleep)
+    ex.lev_mode = "refuse"
+    clock.t = T_OUT
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "closed" and row["how"] == "время"
+    assert "осталось 1x, было 20x: RuntimeError" in clock.sent[-1]
+
+
+def test_exchange_down_after_missed_entry_does_not_break_the_tick(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    ex.lev_mode = "ignore"
+    run(ex, sleep)
+    clock.t = T_IN + dd.GRACE_MS + 1_000
+
+    def down():
+        raise TimeoutError("сеть")
+
+    row = only(dd.tick(ex_factory=down, sleep=sleep))
+    assert row["state"] == "skipped" and "осталось 1x, было 20x: TimeoutError" in clock.sent[-1]
+
+
+def test_liquidation_is_called_liquidation(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    run(ex, sleep)
+    clock.t = T_IN + 2 * H
+    ex.liquidate(2.1)                                   # как HEI 08.12: +5% при плече 20x
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "closed" and row["how"] == "ликвидация"
+    assert row["gross"] == pytest.approx(-0.05) and "закрыта (ликвидация)" in clock.sent[-1]
+
+
+def test_liquidation_before_delisting_is_not_blamed_on_delisting(env):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    run(ex, sleep)
+    ex.liquidate(2.1)                                   # Mac спал: увидели, когда перпа уже нет
+    ex.delist(SYM, _settlement(2.1))
+    clock.t = T_IN + 9 * H
+    assert only(run(ex, sleep)[0])["how"] == "ликвидация"
+
+
+@pytest.mark.parametrize("fail, how", [
+    (False, "закрыта вне скрипта"),
+    (True, "закрыта вне скрипта; причину биржа не отдала"),
+])
+def test_unknown_close_is_not_called_liquidation(env, fail, how):
+    clock, sleep = env
+    add_event()
+    clock.t = T_IN
+    ex = FakeEx(price=2.0)
+    run(ex, sleep)
+    ex.liquidate(1.9)
+    ex.income, ex.income_fail = [], fail                # закрыли руками или не ответила биржа
+    clock.t = T_IN + 2 * H
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "closed" and row["how"] == how
+
+
+def test_selftest_uses_one_x_and_puts_leverage_back(env):
+    L.root().mkdir(parents=True, exist_ok=True)
+    ex = FakeEx(price=0.1, symbols=("DOGE/USDT:USDT",))
+    out = dd.selftest(ex, "DOGE/USDT:USDT")
+    assert ex.lev_sets == [("SHORT", 1, 0), ("SHORT", 20, 3)]
+    assert (out["плечо до пробы"], out["плечо при входе"], out["плечо после пробы"]) == (20, 1, 20)
+
+
+def test_selftest_leaves_no_record_if_leverage_is_refused(env):
+    L.root().mkdir(parents=True, exist_ok=True)
+    ex = FakeEx(price=0.1, symbols=("DOGE/USDT:USDT",))
+    ex.lev_mode = "refuse"
+    with pytest.raises(RuntimeError):
+        dd.selftest(ex, "DOGE/USDT:USDT")
+    assert not ex.sent and "selftest" not in L.load()
