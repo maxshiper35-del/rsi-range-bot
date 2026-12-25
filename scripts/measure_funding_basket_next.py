@@ -16,6 +16,7 @@ from scripts import measure_funding_basket as fb
 from scripts.measure_trend_btceth import FEE, block_ci, fmt, stats
 
 NEXT = replace(fb.RULE, skip=30, cost=FEE + 0.0005)
+WIDE = replace(NEXT, skip=0, top=60, side=20)      # №40-В, заморожено до конца проверки вперёд
 
 
 def main() -> None:
@@ -74,7 +75,7 @@ def main() -> None:
               f"{sm['fund'][z].sum():+.1%} | рынок {stats(M[z])['total']:+.1%}")
     z3 = (idx >= fb.PERIODS[2][1]) & (idx <= fb.PERIODS[2][2])
     for nm, r in (("места 61–90", replace(NEXT, skip=60)),
-                  ("места 1–60, 20 на 20", replace(NEXT, skip=0, top=60, side=20)),
+                  ("места 1–60, 20 на 20", WIDE),
                   ("31–60, издержки как в №32", replace(NEXT, cost=fb.RULE.cost))):
         v, _ = series(r)
         print(f"  {nm:26s} вся история {fmt(stats(v[q]))} || P3 {fmt(stats(v[z3]))}")

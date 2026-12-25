@@ -2,7 +2,9 @@
 фандинга, вход с задержкой. Из основного скрипта ничего не берётся, кроме списка символов №31.
 
   export DATA_ROOT="/Users/mac/bot ctypto/data"
-  .venv/bin/python -m scripts.verify_funding_basket
+  .venv/bin/python -m scripts.verify_funding_basket [wide]
+
+wide — №40-В: 60 монет, 20 на 20, издержки 0.105% на сторону.
 
 Чем отличается от основного расчёта:
   * цены — часовые свечи, вход и выход через 0, 1, 6 и 24 часа после решения;
@@ -12,6 +14,8 @@
 """
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pandas as pd
 
@@ -20,7 +24,7 @@ from scripts.binance_metrics_fetch import root as bm_root
 from scripts.measure_trend_basket import symbols
 
 START, END = pd.Timestamp("2021-01-01"), pd.Timestamp("2026-11-30")
-COST = 0.00075
+TOP, SIDE, COST = (60, 20, 0.00105) if "wide" in sys.argv[1:] else (30, 10, 0.00075)
 DELAYS = (0, 1, 6, 24)
 PARTS = {"P1": (2021, 2022), "P2": (2023, 2024), "P3": (2025, 2026), "всё": (2021, 2026)}
 
@@ -98,7 +102,7 @@ def picks() -> tuple[pd.DataFrame, dict]:
     a["d"] = a["day"] + pd.Timedelta(days=1)
     a = a[(a["d"] >= START) & (a["d"] <= END - pd.Timedelta(days=8))]
     a["rk"] = a.groupby("d")["med"].rank(ascending=False, method="first")
-    return a[a["rk"] <= 30].sort_values(["d", "rk"]), ev
+    return a[a["rk"] <= TOP].sort_values(["d", "rk"]), ev
 
 
 def outcomes(a: pd.DataFrame, ev: dict) -> pd.DataFrame:
@@ -136,10 +140,10 @@ def outcomes(a: pd.DataFrame, ev: dict) -> pd.DataFrame:
 
 
 def book(sig: np.ndarray, vol: np.ndarray, rng) -> np.ndarray:
-    """Веса 10 на 10; одинаковые ставки — по жребию."""
+    """Веса SIDE на SIDE; одинаковые ставки — по жребию."""
     z = np.lexsort((rng.random(len(sig)), np.round(sig, 9)))
     w = np.zeros(len(sig))
-    lo, hi = z[:10], z[-10:]
+    lo, hi = z[:SIDE], z[-SIDE:]
     w[lo] = 0.5 / vol[lo] / (1 / vol[lo]).sum()
     w[hi] = -0.5 / vol[hi] / (1 / vol[hi]).sum()
     return w
@@ -154,7 +158,7 @@ def series(o: pd.DataFrame, h: int, seed: int, shuffle: bool = False) -> pd.Data
         sig, vol = g["sig"].to_numpy(), g["vol"].to_numpy()
         if shuffle:
             sig = rng.permutation(sig)
-        w = book(sig, vol, rng) if len(g) >= 20 else np.zeros(len(g))
+        w = book(sig, vol, rng) if len(g) >= 2 * SIDE else np.zeros(len(g))
         r, f = np.nan_to_num(g[f"r{h}"].to_numpy()), np.nan_to_num(g[f"f{h}"].to_numpy())
         old = held.get(n % 7, {})
         new = dict(zip(g["sym"], w, strict=True))
@@ -194,7 +198,7 @@ def main() -> None:
         s = g.sum()
         print(f"  {y}: {s['price']:+.1%} / {s['fund']:+.1%} / {-s['cost']:+.1%} / "
               f"{s['price'] + s['fund'] - s['cost']:+.1%}")
-    print("\n== Плацебо: сигнал перемешан между 30 монетами, 300 повторов, вход через 1 час")
+    print(f"\n== Плацебо: сигнал перемешан между {TOP} монетами, 300 повторов, вход через 1 час")
     real = {k: ((x["price"] + x["fund"] - x["cost"]) / 7)[(x.index.year >= y0) & (x.index.year <= y1)]  # noqa: E501
             .mean() * 365 for k, (y0, y1) in PARTS.items()}
     fake: dict[str, list] = {k: [] for k in PARTS}

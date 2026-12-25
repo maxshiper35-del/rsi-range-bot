@@ -11,7 +11,8 @@ run — 30 самых торгуемых перпов, сигнал — сред
       волатильности, семь недельных частей; рынок, альфа, семь пунктов критерия; вторая гипотеза —
       книга из №31 и №32.
 forward — проверка вперёд №32-В с 1 декабря 2026: докачивает вышедшие месяцы и считает то же правило
-      (docs/measurements/2026-12-25-funding-basket-forward.md). RULE заморожено до её конца.
+      (docs/measurements/2026-12-25-funding-basket-forward.md). RULE заморожено до её конца. Второй
+      строкой — №40-В, корзина из 60 монет (2026-12-25-funding-basket-next30.md).
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ PERIODS = (("P1", "2021-01-01", "2022-12-31"), ("P2", "2023-01-01", "2024-12-31"
            ("P3 — главный", "2025-01-01", "2026-11-30"))
 FULL = ("вся история", "2021-01-01", "2026-11-30")
 BOOK_VOL, BOOK_CAP, BOOK_WIN = 0.10, 5.0, 90
-FWD, FWD_DD, FWD_REPS = pd.Timestamp("2026-12-01"), 0.20, 300
+FWD, FWD_DD, WIDE_DD, FWD_REPS = pd.Timestamp("2026-12-01"), 0.20, 0.24, 300
 
 
 @dataclass(frozen=True)
@@ -339,16 +340,22 @@ def cmd_forward(_a) -> None:
     idx = pd.date_range(D0, tb.D1, freq="D")
     p = panel(idx)
     x = features(p)
+    from scripts.measure_funding_basket_next import WIDE  # №40-В: места 1–60, 20 на 20
+    forward_line("№32-В", RULE, FWD_DD, p, x, idx)
+    forward_line("№40-В", WIDE, WIDE_DD, p, x, idx)
+
+
+def forward_line(name: str, r: Rule, dd: float, p: dict, x: dict, idx: pd.DatetimeIndex) -> None:
     q = idx >= FWD
     t0 = int(np.flatnonzero(idx == FULL[1])[0])
-    sm = simulate(p, x, RULE, t0)
-    mk = simulate(p, x, replace(RULE, cost=0.0), t0, market=True)
+    sm = simulate(p, x, r, t0)
+    mk = simulate(p, x, replace(r, cost=0.0), t0, market=True)
     S, M = pd.Series(sm["net"], index=idx)[q], pd.Series(mk["net"], index=idx)[q]
     st, (a, b) = stats(S), alpha(S, M)
-    f0 = int(np.flatnonzero(q)[0]) - RULE.hold              # плацебо стартует за неделю
-    fake = np.array([simulate(p, x, RULE, f0, rng=np.random.default_rng(i))["net"][q].sum()
+    f0 = int(np.flatnonzero(q)[0]) - r.hold                 # плацебо стартует за неделю
+    fake = np.array([simulate(p, x, r, f0, rng=np.random.default_rng(i))["net"][q].sum()
                      for i in range(FWD_REPS)])
-    print(f"№32-В, {FWD:%d.%m.%Y} … {tb.D1:%d.%m.%Y}: {fmt(st)}")
+    print(f"{name}, {FWD:%d.%m.%Y} … {tb.D1:%d.%m.%Y}: {fmt(st)}")
     print(f"  цена {sm['price'][q].sum():+.1%}, фандинг {sm['fund'][q].sum():+.1%}, издержки "
           f"{-sm['cost'][q].sum():+.1%}; рынок {stats(M)['total']:+.1%}; альфа {a:+.1%} в год, "
           f"бета {b:+.2f}")
@@ -358,8 +365,8 @@ def cmd_forward(_a) -> None:
           + "; лучшие: " + ", ".join(f"{k[:-4]} {v:+.1%}" for k, v in by.tail(4)[::-1].items()))
     for ym, v in S.groupby(S.index.strftime("%Y-%m")):
         print(f"  {ym}: {stats(v)['total']:+.1%}")
-    print("  ДОСРОЧНО ЗАКРЫТЬ: просадка дошла до 20%" if st["dd"] >= FWD_DD else
-          f"  просадка {st['dd']:.1%} при пороге {FWD_DD:.0%} — продолжаем")
+    print(f"  ДОСРОЧНО ЗАКРЫТЬ: просадка дошла до {dd:.0%}" if st["dd"] >= dd else
+          f"  просадка {st['dd']:.1%} при пороге {dd:.0%} — продолжаем")
 
 
 def selftest() -> None:

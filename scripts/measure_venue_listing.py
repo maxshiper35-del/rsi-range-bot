@@ -6,6 +6,9 @@
   .venv/bin/python -m scripts.measure_venue_listing selftest
   .venv/bin/python -m scripts.measure_venue_listing fetch
   .venv/bin/python -m scripts.measure_venue_listing run
+  .venv/bin/python -m scripts.measure_venue_listing forward
+
+forward — проверка вперёд №39-В: Coinbase после 13.11.2026 и общий счёт трёх бирж с 25.12.2026.
 
 moments сначала требует дневных свечей Upbit (measure_korea_pump fetch): из них курс воны.
 
@@ -26,6 +29,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from scripts import delist_forward as df
 from scripts import measure_delist_short as d
 from scripts import measure_spot_listing as sp
 from scripts import measure_upbit_listing as u
@@ -43,6 +47,8 @@ BACKED = u.STABLE | {"PAXG", "XAUT"}                     # привязаны к
 RENAMED = {"RENDER": "RNDR", "POL": "MATIC", "S": "FTM", "SKY": "MKR", "A": "EOS", "G": "GAL",
            "KAIA": "KLAY", "VAULTA": "EOS", "SYRUP": "MPL", "AWE": "STPT", "MNT": "BIT"}
 VENUES = {"coinbase": "Coinbase", "bithumb": "Bithumb"}
+POOL_START = pd.Timestamp("2026-12-25 12:30", tz="UTC")  # запись условий общего счёта
+POOL_N, POOL_END = 60, pd.Timestamp("2027-10-31", tz="UTC")
 
 
 def vroot() -> Path:
@@ -240,6 +246,64 @@ def cmd_run(_a) -> None:
           f"{hi:+.2%}]")
 
 
+def coinbase_new() -> dict[str, pd.Timestamp]:
+    """Монета → первая сделка: слепок 25.12 и пары, которые появились после него. Время новой пары
+    сохраняется таким, каким увидено впервые."""
+    p = Path(os.environ.get("DATA_ROOT", "data")) / "forward" / "upbit" / "coinbase_first.json"
+    snap = json.loads((vroot() / "coinbase_first.json").read_text())
+    kept = json.loads(p.read_text()) if p.exists() else {}
+    for x in get(f"{CB}/products"):
+        pid = x["id"]
+        if x["quote_currency"] in ("USD", "USDC") and pid not in snap and pid not in kept:
+            t = coinbase_first(pid)
+            if t:                                     # пара заведена, но сделок ещё не было — ждём
+                kept[pid] = t
+    p.write_text(json.dumps(kept, indent=0))
+    out: dict[str, pd.Timestamp] = {}
+    for pid, t in (snap | kept).items():
+        tk, ts = pid.split("-")[0], pd.Timestamp(t)
+        out[tk] = min(out.get(tk, ts), ts)
+    return out
+
+
+def forward_events(perps: set[str], other: list[dict]) -> list[dict]:
+    """Первые сделки на Coinbase после слепка истории; other — события Upbit и Binance."""
+    first, out = coinbase_new(), []
+    for tk, t0 in sorted(first.items(), key=lambda x: x[1]):
+        if t0 <= END or tk in BACKED or RENAMED.get(tk) in first:
+            continue
+        s, why = u.check_perp(tk, t0, perps)
+        near = [e for e in other if not e["why"] and e["sym"] == s and abs(e["t0"] - t0) <= 8 * DAY]
+        if not why and near:
+            why = "рядом листинг на Upbit или Binance, сделка идёт там"
+        if not why:
+            x = get(f"{CB}/products/{tk}-USD/ticker") or get(f"{CB}/products/{tk}-USDC/ticker")
+            m = next((int(k) for k in ("1000000", "1000") if s == f"{k}{tk}USDT"), 1)
+            c = float(df.get(f"{df.BN}/fapi/v1/ticker/price?symbol={s}")["price"])
+            if x and not same(float(x["price"]) * m / c):
+                why = "тот же тикер у другой монеты"
+        out.append(dict(t0=t0, token=tk, sym=s, why=why))
+    return out
+
+
+def cmd_forward(_a) -> None:
+    now, perps = pd.Timestamp.now("UTC"), df.live_perps()
+    up = u.forward_events(perps)
+    bn = sp.forward_events(perps, up)
+    cb = forward_events(perps, up + bn)
+    u.forward_table("№39-В: новых монет на Coinbase после 13.11.2026", cb, now)
+    print()
+    pool = [e for e in up + bn + cb if e["t0"] >= POOL_START and not e["why"]]
+    t, dd = u.forward_table("Общий счёт трёх бирж с 25.12.2026",
+                            sorted(pool, key=lambda e: e["t0"]), now)
+    if dd >= 0.25:
+        print("ДОСРОЧНО ЗАКРЫТЬ: просадка 25%")
+    elif len(t) >= POOL_N or now >= POOL_END:
+        print("ПОРА ПОДВОДИТЬ ИТОГ")
+    else:
+        print(f"итог — на {POOL_N} сделках или {POOL_END:%d.%m.%Y}")
+
+
 def selftest() -> None:
     ev = events()
     for v, x in ev.items():
@@ -257,7 +321,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     cmds = {"moments": cmd_moments, "selftest": lambda _a: selftest(), "fetch": cmd_fetch,
-            "run": cmd_run}
+            "run": cmd_run, "forward": cmd_forward}
     for c in cmds:
         sub.add_parser(c)
     a = ap.parse_args()

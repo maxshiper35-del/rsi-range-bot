@@ -170,10 +170,8 @@ def forward_articles() -> list[dict]:
     return sorted(kept.values(), key=lambda a: a["releaseDate"])
 
 
-def cmd_forward(_a) -> None:
-    now, perps, ev = pd.Timestamp.now("UTC"), df.live_perps(), []
-    upbit = u.forward_events(perps)
-    seen = {e["token"] for e in events("binance")}
+def forward_events(perps: set[str], upbit: list[dict]) -> list[dict]:
+    ev, seen = [], {e["token"] for e in events("binance")}
     for a in forward_articles():
         t0 = pd.Timestamp(a["releaseDate"], unit="ms", tz="UTC")
         for tk in tickers(a["title"], "binance"):
@@ -184,6 +182,12 @@ def cmd_forward(_a) -> None:
             if not why and any(e["sym"] == s and abs(e["t0"] - t0) <= 8 * DAY for e in upbit):
                 why = "рядом листинг на Upbit, сделка идёт в №36-В"
             ev.append(dict(t0=t0, token=tk, sym=s, why=why))
+    return ev
+
+
+def cmd_forward(_a) -> None:
+    now, perps = pd.Timestamp.now("UTC"), df.live_perps()
+    ev = forward_events(perps, u.forward_events(perps))
     u.forward_table("№38 вперёд: листингов спота Binance после 14.11.2026", ev, now)
 
 
