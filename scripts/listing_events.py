@@ -1,12 +1,15 @@
-"""Сборщик событий замера №36-Д: листинги Upbit (пара к воне) и спота Binance у монет, чей перп
-Binance уже торгуется (docs/measurements/2026-12-25-listing-demo.md).
+"""Сборщик событий замера №36-Д: листинги Upbit (пара к воне), спота Binance и Coinbase у монет,
+чей перп Binance уже торгуется (docs/measurements/2026-12-25-listing-demo.md).
+
+У Coinbase ленты объявлений нет: событие — первая сделка монеты на бирже, как в замере №39.
 
 Своего автозапуска нет: раз в час его вызывает сборщик №30 (scripts/delist_forward.py poll). Вход по
 правилу — через сутки после публикации, часового опроса хватает с запасом. События пишутся в
 listing_events.jsonl рядом с событиями №30, сделки по ним ведёт scripts/delist_demo.py.
 
-Правило и отбор монет — те же, что в проверках вперёд №36-В и №38 (scripts/measure_upbit_listing.py,
-scripts/measure_spot_listing.py). В сами проверки этот файл не входит: ленты они читают сами.
+Правило и отбор монет — те же, что в проверках вперёд №36-В, №38 и №39-В (measure_upbit_listing.py,
+measure_spot_listing.py, measure_venue_listing.py). В сами проверки этот файл не входит: ленты они
+читают сами.
 
 Только публичное чтение, без ключей и ордеров.
 """
@@ -21,12 +24,13 @@ from scripts import delist_forward as df
 from scripts import measure_delist_short as d
 from scripts import measure_spot_listing as sp
 from scripts import measure_upbit_listing as u
+from scripts import measure_venue_listing as vl
 
 EVENTS = "listing_events.jsonl"
 EVERY = pd.Timedelta(minutes=55)     # сборщик №30 ходит раз в 5 минут — выходит раз в час
 SILENT = pd.Timedelta(hours=12)      # лента не читается дольше — сообщение админам
-NEAR = pd.Timedelta(days=8)          # листинг той же монеты на второй бирже — не новая сделка
-NAMES = {"upbit": "Upbit", "binance": "Binance"}
+NEAR = pd.Timedelta(days=8)          # листинг той же монеты на другой бирже — не новая сделка
+NAMES = {"upbit": "Upbit", "binance": "Binance", "coinbase": "Coinbase"}
 BINANCE = d.CMS.replace("catalogId=161", "catalogId=48")
 
 
@@ -35,7 +39,10 @@ def _ms(t: pd.Timestamp) -> int:
 
 
 def read_feed(src: str) -> list[tuple[str, str, pd.Timestamp]]:
-    """Первая страница ленты: [(id, заголовок, время публикации)]."""
+    """Первая страница ленты: [(id, заголовок, время публикации)]. У Coinbase — все монеты биржи,
+    вместо заголовка тикер, вместо публикации первая сделка."""
+    if src == "coinbase":
+        return [(f"coinbase{tk}", tk, t0) for tk, t0 in vl.coinbase_coins(tries=2).items()]
     if src == "upbit":
         return [(f"upbit{x['id']}", x["title"],
                  pd.Timestamp(x["first_listed_at"]).tz_convert("UTC")) for x in u.feed(1)]
@@ -47,7 +54,7 @@ def read_feed(src: str) -> list[tuple[str, str, pd.Timestamp]]:
 def tickers(src: str, title: str) -> list[str]:
     if src == "upbit":
         return [x for x in u.tickers(title) if x not in u.STABLE]
-    return sp.tickers(title, "binance")
+    return [title] if src == "coinbase" else sp.tickers(title, "binance")
 
 
 def taken(known: list[dict], src: str, token: str, t0: pd.Timestamp) -> bool:
@@ -70,6 +77,8 @@ def add(src: str, rows: list, now: pd.Timestamp, known: list[dict]) -> None:
                 continue
             perps = perps if perps is not None else df.live_perps()
             sym, why = u.check_perp(tk, t0, perps)
+            if src == "coinbase" and not why and vl.other_coin(tk, str(sym), tries=2):
+                why = "тот же тикер у другой монеты"
             ev = dict(kind="listing", src=src, ann=code, token=tk, sym=None if why else sym,
                       why=why, release=_ms(t0), t_in=_ms(t_in), t_out=_ms(t_in + u.B.hold),
                       first_seen=now.isoformat())
@@ -80,7 +89,7 @@ def add(src: str, rows: list, now: pd.Timestamp, known: list[dict]) -> None:
 
 
 def poll(now: pd.Timestamp | None = None) -> None:
-    """Прочитать обе ленты, не чаще раза в час. Сбой одной не мешает другой."""
+    """Прочитать все ленты, не чаще раза в час. Сбой одной не мешает другим."""
     lock = open(df.froot() / ".listing.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -101,7 +110,7 @@ def poll(now: pd.Timestamp | None = None) -> None:
                 raise RuntimeError("лента пустая")
             add(src, rows, now, known)
             ok[src] = now.isoformat()
-        except Exception as e:                          # noqa: BLE001 — вторая лента важнее
+        except Exception as e:                          # noqa: BLE001 — остальные ленты важнее
             print(f"{now:%Y-%m-%d %H:%M} лента листингов {name}: {type(e).__name__}: "
                   f"{str(e)[:120]}", flush=True)
     watch(st, now)

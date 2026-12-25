@@ -76,11 +76,16 @@ def perp_of(tk: str, syms: set[str]) -> str | None:
                  if x in syms), None)
 
 
-def coinbase_first(pid: str) -> str | None:
+def per_coin(tk: str, s: str) -> int:
+    """Сколько монет в одном контракте: 1000PEPEUSDT — тысяча."""
+    return {"1000": 1000, "1000000": 10**6, "1M": 10**6}.get(s.removesuffix(f"{tk}USDT"), 1)
+
+
+def coinbase_first(pid: str, tries: int = 6) -> str | None:
     """Время сделки №1; если нумерация пары начинается позже — самая ранняя из найденных."""
     time.sleep(0.5)
     for after in (2, 1000, 100_000):
-        x = get(f"{CB}/products/{pid}/trades?limit=1000&after={after}")
+        x = get(f"{CB}/products/{pid}/trades?limit=1000&after={after}", tries)
         if x:
             return min(x, key=lambda t: t["trade_id"])["time"]
     return None
@@ -173,8 +178,7 @@ def price_ratio(e: dict, krw: pd.Series) -> float | None:
                 f"&to={day + DAY + pd.Timedelta(hours=9):%Y-%m-%dT%H:%M:%S}")
         px = float(x[0]["trade_price"]) / krw[day] if x else None
     c = daily(e["sym"])["o"].get(day + DAY)
-    mult = next((int(m) for m in ("1000000", "1000") if e["sym"] == f"{m}{e['token']}USDT"), 1)
-    return None if px is None or c is None else px * mult / float(c)
+    return None if px is None or c is None else px * per_coin(e["token"], e["sym"]) / float(c)
 
 
 def check_prices() -> None:
@@ -246,42 +250,49 @@ def cmd_run(_a) -> None:
           f"{hi:+.2%}]")
 
 
-def coinbase_new() -> dict[str, pd.Timestamp]:
-    """Монета → первая сделка: слепок 25.12 и пары, которые появились после него. Время новой пары
-    сохраняется таким, каким увидено впервые."""
+def coinbase_coins(tries: int = 6) -> dict[str, pd.Timestamp]:
+    """Монета → первая сделка на Coinbase, без привязанных к доллару и золоту и без переименованных.
+    Начало — слепок 25.12, дальше дописываются новые пары. Файл читают и проверка вперёд, и сборщик
+    демо, поэтому он меняется целиком."""
     p = Path(os.environ.get("DATA_ROOT", "data")) / "forward" / "upbit" / "coinbase_first.json"
-    snap = json.loads((vroot() / "coinbase_first.json").read_text())
-    kept = json.loads(p.read_text()) if p.exists() else {}
-    for x in get(f"{CB}/products"):
-        pid = x["id"]
-        if x["quote_currency"] in ("USD", "USDC") and pid not in snap and pid not in kept:
-            t = coinbase_first(pid)
+    have = json.loads(p.read_text()) if p.exists() else {}
+    have = have or json.loads((vroot() / "coinbase_first.json").read_text())
+    for x in get(f"{CB}/products", tries):
+        if x["quote_currency"] in ("USD", "USDC") and x["id"] not in have:
+            t = coinbase_first(x["id"], tries)
             if t:                                     # пара заведена, но сделок ещё не было — ждём
-                kept[pid] = t
-    p.write_text(json.dumps(kept, indent=0))
-    out: dict[str, pd.Timestamp] = {}
-    for pid, t in (snap | kept).items():
+                have[x["id"]] = t
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(have, indent=0))
+    tmp.replace(p)
+    first: dict[str, pd.Timestamp] = {}
+    for pid, t in have.items():
         tk, ts = pid.split("-")[0], pd.Timestamp(t)
-        out[tk] = min(out.get(tk, ts), ts)
-    return out
+        first[tk] = min(first.get(tk, ts), ts)
+    return {tk: t for tk, t in first.items() if tk not in BACKED and RENAMED.get(tk) not in first}
+
+
+def other_coin(tk: str, s: str, tries: int = 6) -> bool:
+    """Тикер тот же, а монета другая: цена на Coinbase далеко от цены перпа."""
+    x = get(f"{CB}/products/{tk}-USD/ticker", tries) or \
+        get(f"{CB}/products/{tk}-USDC/ticker", tries)
+    c = float(df.get(f"{df.BN}/fapi/v1/ticker/price?symbol={s}")["price"])
+    return bool(x) and not same(float(x["price"]) * per_coin(tk, s) / c)
 
 
 def forward_events(perps: set[str], other: list[dict]) -> list[dict]:
     """Первые сделки на Coinbase после слепка истории; other — события Upbit и Binance."""
-    first, out = coinbase_new(), []
-    for tk, t0 in sorted(first.items(), key=lambda x: x[1]):
-        if t0 <= END or tk in BACKED or RENAMED.get(tk) in first:
+    out = []
+    for tk, t0 in sorted(coinbase_coins().items(), key=lambda x: x[1]):
+        if t0 <= END:
             continue
         s, why = u.check_perp(tk, t0, perps)
         near = [e for e in other if not e["why"] and e["sym"] == s and abs(e["t0"] - t0) <= 8 * DAY]
         if not why and near:
             why = "рядом листинг на Upbit или Binance, сделка идёт там"
-        if not why:
-            x = get(f"{CB}/products/{tk}-USD/ticker") or get(f"{CB}/products/{tk}-USDC/ticker")
-            m = next((int(k) for k in ("1000000", "1000") if s == f"{k}{tk}USDT"), 1)
-            c = float(df.get(f"{df.BN}/fapi/v1/ticker/price?symbol={s}")["price"])
-            if x and not same(float(x["price"]) * m / c):
-                why = "тот же тикер у другой монеты"
+        if not why and other_coin(tk, s):
+            why = "тот же тикер у другой монеты"
         out.append(dict(t0=t0, token=tk, sym=s, why=why))
     return out
 

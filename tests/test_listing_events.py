@@ -19,6 +19,7 @@ KRW = "에픽체인(EPIC) 신규 거래지원 안내 (KRW, BTC, USDT 마켓)"
 def box(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_ROOT", str(tmp_path))
     b = {"upbit": [("upbit1", "점검 안내", NOW)], "binance": [("c0", "Notice", NOW)], "asked": [],
+         "coinbase": [("coinbaseOLD", "OLD", NOW - 900 * 24 * H)], "alien": set(),
          "perps": {"EPICUSDT", "NEWUSDT"}, "young": set(), "sent": [], "delivered": 1}
 
     def feed(src):
@@ -35,6 +36,7 @@ def box(tmp_path, monkeypatch):
 
     monkeypatch.setattr(le, "read_feed", feed)
     monkeypatch.setattr(le.u, "check_perp", check)
+    monkeypatch.setattr(le.vl, "other_coin", lambda tk, sym, tries: tk in b["alien"])
     monkeypatch.setattr(df, "live_perps", lambda: b["perps"])
     monkeypatch.setattr(demo, "_load_env", lambda: None)
     monkeypatch.setattr(demo, "send_telegram", lambda t: b["sent"].append(t) or b["delivered"])
@@ -98,6 +100,57 @@ def test_second_exchange_within_eight_days_is_the_same_trade(box):
                        NOW + pd.Timedelta(days=40))]    # на той же бирже — только первое
     le.poll(NOW + pd.Timedelta(days=40))
     assert len(rows()) == 2
+
+
+def test_first_coinbase_trade_is_a_listing(box):
+    box["coinbase"] += [("coinbaseNEW", "NEW", NOW - H), ("coinbaseEPIC", "EPIC", NOW - H)]
+    box["alien"] = {"EPIC"}                             # тикер совпал, а цена чужая
+    le.poll(NOW)
+    le.poll(NOW + H)
+    assert [(e["src"], e["token"], e["why"]) for e in rows()] == \
+        [("coinbase", "NEW", ""), ("coinbase", "EPIC", "тот же тикер у другой монеты")]
+    state: dict = {}
+    demo.register(state, rows(), le._ms(NOW))
+    assert [demo.label(r) for r in state.values()] == ["NEW (листинг Coinbase)"]
+    box["binance"] = [("c2", "Binance Will List New (NEW)", NOW + 48 * H)]
+    le.poll(NOW + 48 * H)                               # через двое суток — та же сделка
+    assert len(rows()) == 2
+
+
+def test_coinbase_coins_grow_from_the_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    old = "2024-05-01T16:00:00Z"
+    (le.vl.vroot() / "coinbase_first.json").write_text(json.dumps(
+        {"AAA-USD": old, "RNDR-USD": old, "USDS-USD": old}))
+    pairs = ["AAA-USD", "AAA-USDC", "RENDER-USD", "NEW-USDC", "NEW-USD", "WAIT-USD", "NEW-BTC"]
+    monkeypatch.setattr(le.vl, "get", lambda url, tries: [
+        {"id": p, "quote_currency": p.split("-")[1]} for p in pairs])
+    asked: list[str] = []
+    trades = {"AAA-USDC": "2027-01-15T07:00:00Z", "RENDER-USD": "2027-01-15T07:00:00Z",
+              "NEW-USDC": "2027-01-15T08:00:00.5Z", "NEW-USD": "2027-01-15T09:00:00Z"}
+    monkeypatch.setattr(le.vl, "coinbase_first",
+                        lambda pid, tries: asked.append(pid) or trades.get(pid))
+    got = {tk: t0 for _, tk, t0 in le.read_feed("coinbase")}
+    assert got == {"AAA": pd.Timestamp(old), "RNDR": pd.Timestamp(old),
+                   "NEW": pd.Timestamp("2027-01-15T08:00:00.5Z")}
+    asked.clear()
+    (le.vl.vroot() / "coinbase_first.json").unlink()    # дальше кэш исследований не нужен
+    assert {tk for _, tk, _ in le.read_feed("coinbase")} == {"AAA", "RNDR", "NEW"}
+    assert asked == ["WAIT-USD"]                        # сделок не было — спросим ещё раз
+
+
+def test_same_ticker_other_coin_is_told_by_price(monkeypatch):
+    price = {"/PEPE-USD/": "0.00001", "PEPEUSDT": "0.0102",
+             "/META-USDC/": "7.1", "METAUSDT": "1200"}
+
+    def get(url, *_):
+        return next(({"price": v} for k, v in price.items() if k in url), None)
+
+    monkeypatch.setattr(le.vl, "get", get)
+    monkeypatch.setattr(df, "get", get)
+    assert not le.vl.other_coin("PEPE", "1000PEPEUSDT")
+    assert le.vl.other_coin("META", "METAUSDT")
+    assert le.vl.per_coin("BABYDOGE", "1MBABYDOGEUSDT") == le.vl.per_coin("X", "1000000XUSDT")
 
 
 def test_broken_feed_does_not_stop_the_other(box, capsys):
