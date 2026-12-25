@@ -147,9 +147,9 @@ def first_trades(venue: str) -> dict[str, pd.Timestamp]:
     return out
 
 
-def venue_events(venue: str, syms: set[str]) -> list[dict]:
+def venue_events(venue: str, syms: set[str], first: dict | None = None) -> list[dict]:
     """Первая сделка монеты на бирже при живом перпе Binance старше 7 дней."""
-    first, out = first_trades(venue), []
+    first, out = first if first is not None else first_trades(venue), []
     for tk, t0 in first.items():
         s = perp_of(tk, syms)
         if not s or tk in BACKED or not START <= t0 <= END or RENAMED.get(tk) in first:
@@ -219,8 +219,12 @@ def events() -> dict[str, list[dict]]:
 
 
 def cmd_fetch(_a) -> None:
+    fetch_minutes([e for v in events().values() for e in v])
+
+
+def fetch_minutes(ev: list[dict]) -> None:
     calls, need = [], {}
-    for e in (e for v in events().values() for e in v):
+    for e in ev:
         calls += [lambda s=e["sym"], day=day: fetch(
             f"{HOST}/daily/klines/{s}/1m/{s}-1m-{day}.zip", u.minute_file(s, day))
             for day in u.days_of(e)]
@@ -233,9 +237,13 @@ def cmd_fetch(_a) -> None:
 
 
 def cmd_run(_a) -> None:
-    mk, ev = Market(), events()
-    got = []
-    for v, name in VENUES.items():
+    read_out(events(), VENUES)
+
+
+def read_out(ev: dict[str, list[dict]], names: dict[str, str]) -> None:
+    """Каждая биржа читается отдельно, условие одно: net > 0 и против похожих не меньше +2.5%."""
+    mk, got = Market(), []
+    for v, name in names.items():
         t, ex = sp.report(mk, ev[v], name)
         dif = ex["dif"]
         print("  разница с похожими по годам:", ", ".join(
