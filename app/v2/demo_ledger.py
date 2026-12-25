@@ -1,11 +1,12 @@
-"""Учёт демо-шортов по делистингам (замер №30-Д, scripts/delist_demo.py).
+"""Учёт демо-шортов после делистингов и листингов (замеры №30-Д и №36-Д, scripts/delist_demo.py).
 
-Позиции этого замера живут на том же демо-счёте BingX (VST), что и позиции executor, но
+Позиции этих замеров живут на том же демо-счёте BingX (VST), что и позиции executor, но
 ведёт их отдельный скрипт со своим учётом — файлом `data/forward/delist/demo_state.json`.
 Модуль намеренно крошечный и без тяжёлых импортов: его читает и скрипт замера, и такт
-executor (чтобы не считать эти позиции сиротами, см. `bingx_executor.orphan_positions`).
+executor: не считать эти позиции сиротами (`bingx_executor.orphan_positions`) и не принимать их
+долю в общей позиции монеты за свою (`share`).
 
-Регистрация: docs/measurements/2026-11-29-delist-demo.md.
+Регистрации: docs/measurements/2026-11-29-delist-demo.md, 2026-12-25-listing-demo.md.
 """
 from __future__ import annotations
 
@@ -37,6 +38,11 @@ def save(state: dict) -> None:
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1))
     os.replace(tmp, p)
+
+
+def share(symbol: str, side: str) -> float:
+    """Сколько в общей позиции символа и стороны принадлежит замерам."""
+    return sum(p["qty"] for p in open_positions() if p["symbol"] == symbol and p["side"] == side)
 
 
 def open_positions() -> list[dict]:

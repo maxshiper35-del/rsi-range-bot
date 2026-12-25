@@ -1,4 +1,5 @@
-"""Демо-шорт по делистингам (замер №30-Д): scripts/delist_demo.py и app/v2/demo_ledger.py.
+"""Демо-шорты после делистингов (№30-Д) и листингов (№36-Д): scripts/delist_demo.py и
+app/v2/demo_ledger.py.
 
 Биржа — подделка в памяти, часы — подменные: тесты не ходят в сеть и не ждут."""
 from __future__ import annotations
@@ -748,3 +749,79 @@ def test_selftest_leaves_no_record_if_leverage_is_refused(env):
     with pytest.raises(RuntimeError):
         dd.selftest(ex, "DOGE/USDT:USDT")
     assert not ex.sent and "selftest" not in L.load()
+
+
+# ───────────────────────── листинги (№36-Д) ─────────────────────────
+
+L_IN = T_REL + 24 * H
+L_OUT = L_IN + 7 * 24 * H
+
+
+def add_listing(token="EPIC", why="", ann="upbit7001", src="upbit"):
+    L.root().mkdir(parents=True, exist_ok=True)
+    with open(L.root() / "listing_events.jsonl", "a") as f:
+        f.write(json.dumps({"kind": "listing", "src": src, "ann": ann, "token": token,
+                            "sym": None if why else token + "USDT", "why": why, "release": T_REL,
+                            "t_in": L_IN, "t_out": L_OUT}) + "\n")
+
+
+def test_listing_short_enters_after_a_day_and_leaves_after_a_week(env):
+    clock, sleep = env
+    add_listing()
+    ex = FakeEx(price=2.0)
+    assert only(run(ex, sleep)[0])["state"] == "pending" and not ex.sent
+    assert "EPIC (листинг Upbit): новое событие" in clock.sent[-1]
+    clock.t = L_IN - 30_000
+    row = only(run(ex, sleep)[0])
+    assert clock.t >= L_IN and row["state"] == "open" and row["stop_px"] == pytest.approx(2.6)
+    assert ex.sent[0]["qty"] == 75.0 and ex.lev["SHORT"] == 1
+    assert ex.sent[0]["params"]["clientOrderID"] == "rsiDupbit7001EPIC"
+    ex.price = 1.5
+    clock.t = L_OUT - 10_000
+    row = only(run(ex, sleep)[0])
+    assert row["state"] == "closed" and row["how"] == "время"
+    assert row["gross"] == pytest.approx(0.25) and ex.pos[(SYM, "SHORT")] == 0.0
+    assert "EPIC (листинг Upbit): закрыта" in clock.sent[-1]
+
+
+@pytest.mark.parametrize("late_min, state", [(40, "open"), (61, "skipped")])
+def test_listing_entry_may_be_an_hour_late(env, late_min, state):
+    clock, sleep = env
+    add_listing()
+    clock.t = L_IN + late_min * 60_000                  # Mac спал в минуту входа
+    assert only(run(FakeEx(), sleep)[0])["state"] == state
+
+
+def test_listing_without_perp_is_silent(env):
+    clock, sleep = env
+    add_listing(why="нет перпа Binance")
+    assert run(FakeEx(), sleep)[0] == {} and clock.sent == []
+
+
+def test_status_counts_the_two_rules_separately(env, capsys):
+    row = {"ann": "a", "state": "closed", "t_in": T_IN, "t_out": T_OUT, "how": "время",
+           "entry_px": 2.0, "exit_px": 1.5, "qty": 75.0}
+    L.save({"a": {**row, "token": "HEI", "net": -0.30},
+            "b": {**row, "token": "STRK", "net": 0.25, "kind": "listing", "src": "upbit"}})
+    dd.cmd_status(None)
+    out = capsys.readouterr().out
+    assert "после делистингов (№30-Д): закрыто сделок 1, средний итог -30.00%" in out
+    assert "после листингов (№36-Д): закрыто сделок 1, средний итог +25.00%" in out
+
+
+def test_executor_does_not_touch_the_demo_share(fresh_db, tmp_path, monkeypatch):
+    """Hedge сливает шорты одной монеты. Стоп executor сработал, осталась доля замера: по журналу
+    executor закрывать нечего, и его сделка считается плоской."""
+    from app.v2 import bingx_executor as bx
+
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    ex = FakeEx()
+    ex.pos[(SYM, "SHORT")] = 75.0
+    t = {"signal_id": 1, "symbol": SYM, "side": "SHORT"}
+    assert bx._position_qty(ex, SYM, "SHORT") == 75.0 and bx._flat_sids(ex, [t]) == set()
+    L.save({"a:EPIC": {"state": "open", "symbol": SYM, "qty": 75.0}})
+    assert bx._position_qty(ex, SYM, "SHORT") == 0.0 and bx._flat_sids(ex, [t]) == {1}
+    assert bx._close_position(ex, t, 40.0) == 0.0 and not ex.sent
+    ex.pos[(SYM, "SHORT")] = 115.0                      # позиция executor жива рядом с нашей
+    assert bx._position_qty(ex, SYM, "SHORT") == 40.0 and bx._flat_sids(ex, [t]) == set()
+    assert L.share(SYM, "LONG") == 0.0

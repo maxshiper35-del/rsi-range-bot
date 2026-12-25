@@ -7,7 +7,8 @@
 
 poll   — первая страница раздела Delisting CMS Binance; новые статьи пишутся с временем первого
          обнаружения; по событиям «Binance Will Delist … on DATE» — снимки стаканов Binance, Bybit
-         и BingX при обнаружении и в час входа. launchd запускает каждые 5 минут.
+         и BingX при обнаружении и в час входа. launchd запускает каждые 5 минут. После своей
+         работы вызывает сборщик листингов для демо №36-Д (scripts/listing_events.py, раз в час).
 report — закрытые события: главный вариант (вход через ≥60 мин после releaseDate) и быстрый (через
          ≥5 мин после обнаружения), стоп +30% по максимуму минуты; свечи и фандинг — fapi Binance.
 
@@ -177,6 +178,19 @@ def cmd_poll(_a) -> None:
             snapshot(ev, "вход")
 
 
+def cmd_poll_all(a) -> None:
+    """Что запускает launchd: делистинги (№30), затем листинги для демо №36-Д. Друг другу они не
+    мешают: листинги читаются и после сбоя №30, а их собственный сбой только печатается."""
+    try:
+        cmd_poll(a)
+    finally:
+        try:
+            from scripts import listing_events
+            listing_events.poll()
+        except Exception as e:                          # noqa: BLE001
+            print(f"листинги: {type(e).__name__}: {str(e)[:120]}", flush=True)
+
+
 def watch_demo(now: pd.Timestamp) -> None:
     """Демо-такт №30-Д (scripts/delist_demo.py) отмечает пульс раз в минуту. Замолчал дольше
     15 минут — одно сообщение админам, ожил — ещё одно. Пульса нет вовсе — демо не ставили,
@@ -315,7 +329,7 @@ def main() -> None:
     sub.add_parser("poll")
     sub.add_parser("report")
     a = ap.parse_args()
-    {"poll": cmd_poll, "report": cmd_report}[a.cmd](a)
+    {"poll": cmd_poll_all, "report": cmd_report}[a.cmd](a)
 
 
 if __name__ == "__main__":

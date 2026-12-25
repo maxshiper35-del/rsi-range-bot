@@ -1,6 +1,8 @@
-"""Замер №30-Д: правило №28 (шорт после объявления Binance о делистинге, стоп +30%) на
-демо-счёте BingX — виртуальные деньги (VST), параллельно бумажной проверке №30.
-Регистрация: docs/measurements/2026-11-29-delist-demo.md.
+"""Шорты после событий на демо-счёте BingX — виртуальные деньги (VST), параллельно бумаге:
+  №30-Д — правило №28, объявление Binance о делистинге
+          (docs/measurements/2026-11-29-delist-demo.md);
+  №36-Д — правило №36-Б, листинг на Upbit или на споте Binance
+          (docs/measurements/2026-12-25-listing-demo.md).
 
   export DATA_ROOT="/Users/mac/bot ctypto/data"
   .venv/bin/python -m scripts.delist_demo tick      # launchd, раз в минуту
@@ -9,14 +11,16 @@
   .venv/bin/python -m scripts.delist_demo selftest  # пробный круг на 10 VST (шорт, стоп, закрытие)
   .venv/bin/python -m scripts.delist_demo ping      # пробное уведомление админам в Telegram
 
-События берутся из events.jsonl сборщика №30 (scripts/delist_forward.py) — своей ленты
-у скрипта нет. По каждому событию ровно одна сделка:
+Своей ленты у скрипта нет. Делистинги — из events.jsonl сборщика №30 (scripts/delist_forward.py),
+листинги — из listing_events.jsonl (scripts/listing_events.py). На событие ровно одна сделка:
   вход   — рыночный шорт в первый час, который начинается не раньше 60 минут после
            публикации (то же время, что у бумажного варианта); объём NOTIONAL_VST без плеча:
            перед ордером шорту ставится 1x (app/v2/demo_leverage.py), биржа не подтвердила —
            не входим;
   стоп   — +30% от цены входа, отдельным ордером биржи сразу после входа;
   выход  — по рынку в 00:00 UTC даты делистинга.
+У листинга другое только время: вход через сутки после публикации (опоздать можно на час), выход
+через 7 суток после входа. Оба времени пишет в событие сборщик.
 
 БЕЗОПАСНОСТЬ. Только демо: sandbox включается в коде и проверяется по адресу API перед
 каждым запуском, реальный счёт этим скриптом торговать нельзя. На том же демо-счёте живёт
@@ -55,6 +59,7 @@ STOP_UP = 0.30              # стоп: +30% от цены входа (прав�
 DELAY_MS = 60 * 60_000      # вход не раньше чем через 60 минут после публикации
 HOUR_MS = 3_600_000
 GRACE_MS = 120_000          # опоздали ко входу больше чем на 2 минуты — событие пропускается
+GRACE_LISTING_MS = HOUR_MS  # у листинга вход и так через сутки: час ничего не меняет
 AHEAD_MS = 75_000           # за столько до входа/выхода тик остаётся ждать точного времени
 CHECK_MS = 300_000          # открытую позицию сверяем с биржей раз в 5 минут
 STALE_MS = 30 * 60_000      # сборщик не читал ленту дольше — тревога (шесть пропущенных опросов)
@@ -91,8 +96,26 @@ def client_id(row: dict) -> str:
 
 
 def read_events() -> list[dict]:
-    p = L.root() / "events.jsonl"
-    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+    out = []
+    for name in ("events.jsonl", "listing_events.jsonl"):
+        p = L.root() / name
+        if p.exists():
+            out += [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+    return out
+
+
+def is_listing(row: dict) -> bool:
+    return row.get("kind") == "listing"
+
+
+def label(row: dict) -> str:
+    """Монета для сообщений и сводки; у листинга — с биржей."""
+    name = row.get("token", "?")
+    return f"{name} (листинг {str(row.get('src')).capitalize()})" if is_listing(row) else name
+
+
+def grace_ms(row: dict) -> int:
+    return GRACE_LISTING_MS if is_listing(row) else GRACE_MS
 
 
 _OUTBOX: list[str] = []      # строки для Telegram, копятся за такт
@@ -131,7 +154,7 @@ def flush_outbox() -> None:
     if _OUTBOX:
         text = "\n".join(_OUTBOX)
         _OUTBOX.clear()
-        send_telegram("📉 Демо-шорт по делистингам (BingX, VST)\n" + text)
+        send_telegram("📉 Демо-шорты после событий (BingX, VST)\n" + text)
 
 
 def _safe(text: str) -> str:
@@ -140,9 +163,8 @@ def _safe(text: str) -> str:
 
 
 def log(row: dict, text: str) -> None:
-    line = f"{iso(now_ms())} {row.get('token', '?')}: {text}"
-    print(line, flush=True)
-    _OUTBOX.append(f"{row.get('token', '?')}: {text}")
+    print(f"{iso(now_ms())} {label(row)}: {text}", flush=True)
+    _OUTBOX.append(f"{label(row)}: {text}")
     with open(L.root() / "demo_log.jsonl", "a") as f:
         f.write(json.dumps({"t": iso(now_ms()), "ann": row.get("ann"), "token": row.get("token"),
                             "state": row.get("state"), "text": text}, ensure_ascii=False) + "\n")
@@ -471,7 +493,8 @@ def watch_collector() -> None:
         flag.write_text(iso(now_ms()))
         how = "ни разу" if age is None else f"уже {age // 60_000} мин"
         _OUTBOX.append(f"⚠️ Сборщик объявлений Binance не читал ленту {how}. Новые делистинги "
-                       f"не увидим ни на бумаге, ни на демо. Смотреть logs/delist_forward.log и "
+                       f"не увидим ни на бумаге, ни на демо, листинги — если не работает и он сам. "
+                       f"Смотреть logs/delist_forward.log и "
                        f"launchctl print gui/$(id -u)/com.rsirange.delist-forward")
     elif not stale and flag.exists():
         flag.unlink()
@@ -486,18 +509,23 @@ def _wait_until(target_ms: int, sleep) -> None:
 
 
 def register(state: dict, events: list[dict], now: int) -> bool:
-    """Завести новые события. Опоздавшие и неторгуемые сразу помечаются пропущенными."""
+    """Завести новые события. Опоздавшие и неторгуемые сразу помечаются пропущенными. Листинг без
+    перпа (why) в учёт не идёт: таких много, и сборщик их уже отсеял."""
     changed = False
     for ev in events:
         k = key(ev)
-        if k in state:
+        if k in state or ev.get("why"):
             continue
-        row = {"ann": ev["ann"], "token": ev["token"], "delist": ev["delist"],
-               "release": int(ev["release"]), "t_in": t_in_ms(ev["release"]),
-               "t_out": t_out_ms(ev["delist"]), "state": "pending", "seen": now}
+        row = {"ann": ev["ann"], "token": ev["token"], "release": int(ev["release"]),
+               "state": "pending", "seen": now}
+        if is_listing(ev):
+            row.update(kind="listing", src=ev["src"], t_in=int(ev["t_in"]), t_out=int(ev["t_out"]))
+        else:
+            row.update(delist=ev["delist"], t_in=t_in_ms(ev["release"]),
+                       t_out=t_out_ms(ev["delist"]))
         if not ev.get("sym"):
             row.update(state="skipped", note="на Binance нет перпа — не событие правила")
-        elif now > row["t_in"] + GRACE_MS:
+        elif now > row["t_in"] + grace_ms(row):
             row.update(state="skipped", note="событие увидено после времени входа")
         elif row["t_out"] <= row["t_in"]:
             row.update(state="skipped", note="делистинг раньше времени входа")
@@ -549,7 +577,7 @@ def _tick(ex_factory, sleep) -> dict:
                         log(row, row["note"])
                     continue
                 _wait_until(row["t_in"], sleep)
-                if now_ms() > row["t_in"] + GRACE_MS:
+                if now_ms() > row["t_in"] + grace_ms(row):
                     row.update(state="skipped", note="опоздали ко входу")
                     log(row, row["note"])
                 else:
@@ -563,9 +591,9 @@ def _tick(ex_factory, sleep) -> dict:
                 check_open(get_ex(), row)
         except Exception as e:                          # noqa: BLE001 — одна сделка не роняет остальные
             row["last_error"] = f"{iso(now_ms())} {type(e).__name__}: {str(e)[:160]}"
-            print(f"{row.get('token')}: сбой шага — {row['last_error']}", flush=True)
+            print(f"{label(row)}: сбой шага — {row['last_error']}", flush=True)
             if row.get("error_kind") != type(e).__name__:       # в Telegram — только первый раз
-                _OUTBOX.append(f"{row.get('token')}: сбой шага ({row['state']}) — "
+                _OUTBOX.append(f"{label(row)}: сбой шага ({row['state']}) — "
                                f"{type(e).__name__}: {_safe(str(e))}. Повторю на следующем такте.")
             row["error_kind"] = type(e).__name__
         else:
@@ -582,7 +610,7 @@ def cmd_status(_a) -> None:
         print("событий пока не было")
         return
     for row in sorted(state.values(), key=lambda r: r["t_in"]):
-        line = (f"{row['token']:8s} {row['state']:9s} вход {iso(row['t_in'])} "
+        line = (f"{label(row):8s} {row['state']:9s} вход {iso(row['t_in'])} "
                 f"выход {iso(row['t_out'])}")
         if row.get("entry_px"):
             line += f" | вошли {row['entry_px']:g} × {row.get('qty', 0):g}"
@@ -594,9 +622,11 @@ def cmd_status(_a) -> None:
         if row.get("last_error"):
             line += f" | сбой: {row['last_error']}"
         print(line)
-    done = [r["net"] for r in state.values() if r["state"] == "closed" and r.get("net") is not None]
-    if done:
-        print(f"закрыто сделок: {len(done)}, средний итог {sum(done) / len(done):+.2%}")
+    for listing, name in ((False, "после делистингов (№30-Д)"), (True, "после листингов (№36-Д)")):
+        done = [r["net"] for r in state.values() if is_listing(r) == listing
+                and r["state"] == "closed" and r.get("net") is not None]
+        if done:
+            print(f"{name}: закрыто сделок {len(done)}, средний итог {sum(done) / len(done):+.2%}")
 
 
 def cmd_check(_a) -> None:
@@ -661,7 +691,7 @@ def selftest(ex, symbol: str, notional: float = SELFTEST_VST) -> dict:
 
 def cmd_ping(_a) -> None:
     _load_env()
-    n = send_telegram("🔔 Демо-шорт по делистингам: уведомления подключены.\n"
+    n = send_telegram("🔔 Демо-шорты после событий: уведомления подключены.\n"
                       "Сюда придут новое событие, вход, стоп и выход каждой сделки на демо BingX.")
     print(f"доставлено админам: {n}")
 

@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from app import clock, db, runtime
-from app.v2 import demo_leverage
+from app.v2 import demo_ledger, demo_leverage
 
 # клиентские id: rsiE<sid> — вход; аварийный стоп прикреплён к входу (BingX создаёт
 # его при филле сам, отдельного client_id у него нет)
@@ -935,10 +935,15 @@ def _position_qty(ex, symbol: str, side: str) -> float:
 
     Сетевой сбой ПОДНИМАЕТСЯ наверх (аудит 02.09): раньше глотался и возвращал 0.0 —
     «позиция плоская» — и ветка close помечала сделку закрытой при ЖИВОЙ позиции.
-    Теперь сбой уходит в retry-ветку reconcile и повторяется следующим тактом."""
+    Теперь сбой уходит в retry-ветку reconcile и повторяется следующим тактом.
+
+    Без демо-шортов замеров №30-Д и №36-Д: биржа сливает их с нашей позицией. Иначе после
+    сработавшего стопа executor закрывал бы по журналу чужую долю (25.12: за неделю после
+    листинга STRK он сам шортил эту монету трижды)."""
     for p in ex.fetch_positions([symbol]):
         if (p.get("side") or "").upper() == side:
-            return float(p.get("contracts") or 0.0)
+            have, demo = float(p.get("contracts") or 0.0), demo_ledger.share(symbol, side)
+            return max(0.0, round(have - demo, 8)) if demo else have
     return 0.0
 
 
@@ -1565,9 +1570,8 @@ def _match_orphans(positions: list, tracked: list, tol: float = 0.02) -> list:
 def orphan_positions(ex) -> list:
     tracked = db.query("SELECT symbol, side, qty FROM executor_orders "
                        "WHERE state IN ('placing','placed','filled')")
-    # демо-шорты по делистингам (замер №30-Д) ведёт scripts/delist_demo.py в своём учёте:
+    # демо-шорты замеров №30-Д и №36-Д ведёт scripts/delist_demo.py в своём учёте:
     # для executor это не сироты, и /executor sweep их не закрывает
-    from app.v2 import demo_ledger
     return _match_orphans(ex.fetch_positions(), list(tracked) + demo_ledger.open_positions())
 
 
@@ -1683,7 +1687,8 @@ def _flat_sids(ex, rows: list) -> set:
     out = set()
     for t in rows:
         lim = ((markets.get(t["symbol"]) or {}).get("limits") or {}).get("amount") or {}
-        have = qty.get((t["symbol"], t["side"]), 0.0)
+        have = (qty.get((t["symbol"], t["side"]), 0.0)
+                - demo_ledger.share(t["symbol"], t["side"]))
         if have <= 0 or have < float(lim.get("min") or 0.0):
             out.add(t["signal_id"])
     return out
