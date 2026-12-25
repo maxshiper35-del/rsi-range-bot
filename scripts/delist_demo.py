@@ -13,7 +13,7 @@
 у скрипта нет. По каждому событию ровно одна сделка:
   вход   — рыночный шорт в первый час, который начинается не раньше 60 минут после
            публикации (то же время, что у бумажного варианта); объём NOTIONAL_VST без плеча:
-           перед ордером плечо шорта ставится 1x и перечитывается с биржи, не подтвердилось —
+           перед ордером шорту ставится 1x (app/v2/demo_leverage.py), биржа не подтвердила —
            не входим;
   стоп   — +30% от цены входа, отдельным ордером биржи сразу после входа;
   выход  — по рынку в 00:00 UTC даты делистинга.
@@ -25,8 +25,7 @@ executor бота, поэтому:
     который вернула биржа при его постановке, — чужие ордера не трогаются никогда;
   * если на счёте уже есть шорт той же монеты (сделка бота), событие пропускается:
     в hedge-режиме позиции одной стороны сливаются;
-  * позиции замера видны executor через app/v2/demo_ledger.py и не считаются сиротами;
-  * плечо меняется только у шорта этой монеты и после сделки возвращается прежнее.
+  * позиции замера видны executor через app/v2/demo_ledger.py и не считаются сиротами.
 Файл DEMO_OFF в папке данных замера останавливает новые входы; открытые позиции скрипт
 продолжает вести до выхода.
 
@@ -49,11 +48,10 @@ import time
 from datetime import datetime, timezone
 
 from app.v2 import demo_ledger as L
+from app.v2 import demo_leverage
 
 NOTIONAL_VST = 150.0        # объём сделки: как депозит владельца, без плеча
 STOP_UP = 0.30              # стоп: +30% от цены входа (правило №28)
-LEVERAGE = 1                # плечо шорта. По умолчанию на счёте изолированные 20x: с ними биржа
-                            # ликвидирует уже на +5%, задолго до стопа (так закрылась HEI 08.12)
 DELAY_MS = 60 * 60_000      # вход не раньше чем через 60 минут после публикации
 HOUR_MS = 3_600_000
 GRACE_MS = 120_000          # опоздали ко входу больше чем на 2 минуты — событие пропускается
@@ -190,50 +188,6 @@ def short_qty(ex, symbol: str) -> float:
         if (p.get("side") or "").upper() == "SHORT":
             return float(p.get("contracts") or 0.0)
     return 0.0
-
-
-def short_leverage(ex, symbol: str) -> int:
-    """Плечо шорта по монете, как его видит биржа (0 — не сказала)."""
-    return int((ex.fetch_leverage(symbol) or {}).get("shortLeverage") or 0)
-
-
-def set_short_leverage(ex, symbol: str, x: int) -> None:
-    """Поставить плечо шорта и перечитать. Не подтвердилось — исключение. Лонг не трогаем."""
-    ex.set_leverage(x, symbol, params={"side": "SHORT"})
-    got = short_leverage(ex, symbol)
-    if got != x:
-        raise RuntimeError(f"плечо шорта на бирже {got}x вместо {x}x")
-
-
-def drop_leverage(ex, row: dict, state: dict) -> None:
-    """Перед входом: плечо шорта 1x. Прежнее пишем в учёт ДО смены, чтобы потом вернуть."""
-    before = short_leverage(ex, row["symbol"])
-    if before != LEVERAGE:
-        row["lev_before"] = before
-        L.save(state)
-        set_short_leverage(ex, row["symbol"], LEVERAGE)
-
-
-def give_back_leverage(get_ex, row: dict) -> None:
-    """После сделки: вернуть плечо, которое было до неё, — счёт общий с executor. Перп снят —
-    возвращать нечему. На счёте другой шорт монеты — не трогаем: 20x приблизило бы его
-    ликвидацию. Сделка к этому моменту закрыта и записана, поэтому сбой здесь такт не роняет."""
-    before = row.get("lev_before")
-    if not before:
-        return
-    why = ""
-    try:
-        ex = get_ex()
-        if gone(ex, row):
-            return
-        if short_qty(ex, row["symbol"]) > 0:
-            why = "на счёте есть другой шорт этой монеты"
-        else:
-            set_short_leverage(ex, row["symbol"], before)
-    except Exception as e:                              # noqa: BLE001
-        why = type(e).__name__
-    if why:
-        log(row, f"плечо шорта осталось {LEVERAGE}x, было {before}x: {why}")
 
 
 def _filled(ex, o: dict, symbol: str) -> dict:
@@ -418,8 +372,7 @@ def enter(ex, row: dict, state: dict) -> None:
     if qty <= 0 or qty < min_amt or qty * px < min_cost:
         row.update(state="skipped", note="объём ниже минимума биржи")
         return log(row, row["note"])
-    row["symbol"] = sym
-    drop_leverage(ex, row, state)                       # не вышло — исключение, ордера не будет
+    demo_leverage.ensure(ex, sym, "SHORT")              # не вышло — исключение, ордера не будет
     # учёт ДО ордера: сбой после отправки не оставит позицию без хозяина
     row.update(state="entering", symbol=sym, qty=qty, client_id=client_id(row))
     L.save(state)
@@ -618,8 +571,6 @@ def _tick(ex_factory, sleep) -> dict:
         else:
             row.pop("error_kind", None)
         L.save(state)
-        if row["state"] in DONE and row.get("lev_before"):
-            give_back_leverage(get_ex, row)
     return state
 
 
@@ -661,9 +612,8 @@ def cmd_check(_a) -> None:
 
 def selftest(ex, symbol: str, notional: float = SELFTEST_VST) -> dict:
     """Пробный круг теми же вызовами, что и боевой путь: плечо 1x → шорт → стоп +30% → снять свой
-    стоп → закрыть → вернуть плечо. Работает только со своими id; что бы ни случилось, закрывает
-    открытое собой. На время круга держит замок такта и пишет позицию в учёт, чтобы executor не
-    принял её за сироту."""
+    стоп → закрыть. Работает только со своими id; что бы ни случилось, закрывает открытое собой.
+    На время круга держит замок такта и пишет позицию в учёт (executor не примет за сироту)."""
     lock = open(L.root() / ".demo.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
     if symbol not in ex.markets:
@@ -680,9 +630,8 @@ def selftest(ex, symbol: str, notional: float = SELFTEST_VST) -> dict:
     L.save(state)
     out: dict = {"symbol": symbol, "qty": qty}
     try:
-        out["плечо до пробы"] = short_leverage(ex, symbol)
-        drop_leverage(ex, row, state)
-        out["плечо при входе"] = short_leverage(ex, symbol)
+        demo_leverage.ensure(ex, symbol, "SHORT")
+        out["плечо"] = demo_leverage.current(ex, symbol, "SHORT")
         o = _filled(ex, ex.create_order(symbol, "market", "sell", qty, None, params={
             "positionSide": "SHORT", "clientOrderID": row["client_id"]}), symbol)
         row.update(entry_px=float(o.get("average") or px), entry_fee=_fee(o),
@@ -704,8 +653,6 @@ def selftest(ex, symbol: str, notional: float = SELFTEST_VST) -> dict:
         closed = _close_market(ex, row)
         out["выход"] = closed.get("average")
         out["осталось шорта"] = short_qty(ex, symbol)
-        give_back_leverage(lambda: ex, row)
-        out["плечо после пробы"] = short_leverage(ex, symbol)
         state = L.load()
         state.pop("selftest", None)
         L.save(state)

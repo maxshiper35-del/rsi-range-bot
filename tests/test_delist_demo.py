@@ -650,8 +650,7 @@ def test_short_leverage_is_one_before_the_order(env):
     ex = FakeEx(price=2.0)
     row = only(run(ex, sleep)[0])
     assert ex.lev_sets == [("SHORT", 1, 0)]             # до первого ордера и только шорт
-    assert ex.lev == {"LONG": 20, "SHORT": 1}
-    assert row["state"] == "open" and row["lev_before"] == 20
+    assert ex.lev == {"LONG": 20, "SHORT": 1} and row["state"] == "open"
 
 
 @pytest.mark.parametrize("mode", ["ignore", "refuse"])
@@ -668,49 +667,19 @@ def test_no_entry_without_confirmed_leverage(env, mode):
     assert only(run(ex, sleep)[0])["state"] == "skipped" and not ex.sent
 
 
-def test_retry_after_blind_change_remembers_real_leverage(env):
+def test_entry_after_unread_leverage_change(env):
     clock, sleep = env
     add_event()
     clock.t = T_IN
     ex = FakeEx(price=2.0)
-    ex.lev_mode = "blind"
+    ex.lev_mode = "blind"                               # сменить вышло, перечитать — нет: не входим
     assert only(run(ex, sleep)[0])["state"] == "pending" and not ex.sent
     ex.lev_mode = "ok"
-    clock.t = T_IN + 60_000                             # плечо уже 1x — входим, прежнее помним
-    row = only(run(ex, sleep)[0])
-    assert row["state"] == "open" and row["lev_before"] == 20
-    clock.t = T_OUT
-    run(ex, sleep)
-    assert ex.lev["SHORT"] == 20
+    clock.t = T_IN + 60_000                             # следующий такт видит 1x и входит
+    assert only(run(ex, sleep)[0])["state"] == "open" and len(ex.lev_sets) == 1
 
 
-def test_leverage_comes_back_after_the_trade(env):
-    clock, sleep = env
-    add_event()
-    clock.t = T_IN
-    ex = FakeEx(price=2.0)
-    stop_id = only(run(ex, sleep)[0])["stop_id"]
-    clock.t = T_IN + 6 * 60_000
-    ex.trigger_stop(stop_id, 2.6)
-    assert only(run(ex, sleep)[0])["how"] == "стоп" and ex.lev["SHORT"] == 20
-    n = len(ex.lev_sets)
-    clock.t += 60_000
-    run(ex, sleep)                                      # закрытую сделку больше не трогаем
-    assert len(ex.lev_sets) == n
-
-
-def test_leverage_already_one_is_not_touched(env):
-    clock, sleep = env
-    add_event()
-    clock.t = T_IN
-    ex = FakeEx(price=2.0)
-    ex.lev["SHORT"] = 1
-    assert "lev_before" not in only(run(ex, sleep)[0])
-    clock.t = T_OUT
-    assert only(run(ex, sleep)[0])["state"] == "closed" and ex.lev_sets == []
-
-
-def test_leverage_is_not_raised_under_someone_elses_short(env):
+def test_leverage_stays_one_after_the_trade(env):
     clock, sleep = env
     add_event()
     clock.t = T_IN
@@ -720,36 +689,7 @@ def test_leverage_is_not_raised_under_someone_elses_short(env):
     clock.t = T_OUT
     row = only(run(ex, sleep)[0])
     assert row["state"] == "closed" and ex.pos[(SYM, "SHORT")] == 40.0
-    assert ex.lev["SHORT"] == 1 and "осталось 1x, было 20x" in clock.sent[-1]
-
-
-def test_failed_leverage_return_does_not_break_the_tick(env):
-    clock, sleep = env
-    add_event()
-    clock.t = T_IN
-    ex = FakeEx(price=2.0)
-    run(ex, sleep)
-    ex.lev_mode = "refuse"
-    clock.t = T_OUT
-    row = only(run(ex, sleep)[0])
-    assert row["state"] == "closed" and row["how"] == "время"
-    assert "осталось 1x, было 20x: RuntimeError" in clock.sent[-1]
-
-
-def test_exchange_down_after_missed_entry_does_not_break_the_tick(env):
-    clock, sleep = env
-    add_event()
-    clock.t = T_IN
-    ex = FakeEx(price=2.0)
-    ex.lev_mode = "ignore"
-    run(ex, sleep)
-    clock.t = T_IN + dd.GRACE_MS + 1_000
-
-    def down():
-        raise TimeoutError("сеть")
-
-    row = only(dd.tick(ex_factory=down, sleep=sleep))
-    assert row["state"] == "skipped" and "осталось 1x, было 20x: TimeoutError" in clock.sent[-1]
+    assert ex.lev["SHORT"] == 1 and len(ex.lev_sets) == 1     # 20x убило бы его на +4%
 
 
 def test_liquidation_is_called_liquidation(env):
@@ -794,12 +734,11 @@ def test_unknown_close_is_not_called_liquidation(env, fail, how):
     assert row["state"] == "closed" and row["how"] == how
 
 
-def test_selftest_uses_one_x_and_puts_leverage_back(env):
+def test_selftest_uses_one_x(env):
     L.root().mkdir(parents=True, exist_ok=True)
     ex = FakeEx(price=0.1, symbols=("DOGE/USDT:USDT",))
     out = dd.selftest(ex, "DOGE/USDT:USDT")
-    assert ex.lev_sets == [("SHORT", 1, 0), ("SHORT", 20, 3)]
-    assert (out["плечо до пробы"], out["плечо при входе"], out["плечо после пробы"]) == (20, 1, 20)
+    assert ex.lev_sets == [("SHORT", 1, 0)] and out["плечо"] == 1
 
 
 def test_selftest_leaves_no_record_if_leverage_is_refused(env):
