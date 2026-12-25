@@ -5,22 +5,28 @@
   .venv/bin/python -m scripts.measure_upbit_listing selftest
   .venv/bin/python -m scripts.measure_upbit_listing fetch
   .venv/bin/python -m scripts.measure_upbit_listing run
+  .venv/bin/python -m scripts.measure_upbit_listing forward
 
 А — лонг через две полные минуты после публикации на 24 часа, стоп −15%; Б — шорт через сутки на
 7 дней, стоп +30%. Вход и стоп — по худшей цене своей минуты.
+forward — проверка вперёд №36-В: то же правило Б на объявлениях после 13.11.2026, лента Upbit и
+публичные свечи Binance (docs/measurements/2026-12-25-upbit-short-forward.md). B заморожено.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import re
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from scripts import delist_forward as df
 from scripts import measure_delist_short as d
 from scripts.binance_metrics_fetch import HOST, fetch, run_calls
 from scripts.binance_metrics_fetch import root as bm_root
@@ -32,6 +38,11 @@ DAY, MIN, HOUR = pd.Timedelta(days=1), pd.Timedelta(minutes=1), pd.Timedelta(hou
 SLIP = d.SLIP_THIN
 MARKETS = {"KRW", "BTC", "USDT"}
 SPLIT = pd.Timestamp("2026-06-15", tz="UTC")
+FEED = ("https://api-manager.upbit.com/api/v1/announcements?os=web&page={page}&per_page=20"
+        "&category=trade")
+FWD_START = pd.Timestamp("2026-11-13 07:00:02", tz="UTC")    # последняя запись слепка истории
+STABLE = d.STABLE | {"USDT", "USDE", "USD1", "RLUSD", "PYUSD", "USDS", "DAI", "EURC"}
+FWD_N, FWD_END = 40, pd.Timestamp("2027-09-30", tz="UTC")
 
 
 @dataclass(frozen=True)
@@ -285,6 +296,132 @@ def cmd_run(_a) -> None:
         line(f"{nm} после 15.06.2026", t[t["t0"] >= SPLIT])
 
 
+def forward_notices() -> list[dict]:
+    """Объявления после слепка. Каждое хранится таким, каким увидено впервые: время публикации
+    задним числом не меняется."""
+    p = Path(os.environ.get("DATA_ROOT", "data")) / "forward" / "upbit" / "notices.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    kept = {x["id"]: x for x in json.loads(p.read_text())} if p.exists() else {}
+    for page in range(1, 60):
+        rows = df.get(FEED.format(page=page), tries=6)["data"]["notices"]
+        fresh = [x for x in rows if pd.Timestamp(x["first_listed_at"]) > FWD_START]
+        new = [x for x in fresh if x["id"] not in kept]
+        for x in new:
+            kept[x["id"]] = {k: x[k] for k in ("id", "title", "first_listed_at")}
+        if not rows or not new:
+            break
+        time.sleep(3)
+    p.write_text(json.dumps(list(kept.values()), ensure_ascii=False, indent=0))
+    return sorted(kept.values(), key=lambda x: x["first_listed_at"])
+
+
+def day_candles(s: str, t0: pd.Timestamp) -> pd.DataFrame:
+    ms = int((t0.floor("D") - 14 * DAY).timestamp() * 1000)
+    k = df.get(f"{df.BN}/fapi/v1/klines?symbol={s}&interval=1d&startTime={ms}&limit=16")
+    x = pd.DataFrame([(int(r[0]), float(r[7])) for r in k], columns=["t", "qv"])
+    return x.set_index(pd.to_datetime(x["t"], unit="ms", utc=True))
+
+
+def forward_events(perps: set[str]) -> list[dict]:
+    out = []
+    for a in forward_notices():
+        t0 = pd.Timestamp(a["first_listed_at"]).tz_convert("UTC")
+        for tk in tickers(a["title"]):
+            if tk in STABLE:
+                continue
+            s = next((x for x in (f"{tk}USDT", f"1000{tk}USDT", f"1000000{tk}USDT", f"1M{tk}USDT")
+                      if x in perps), None)
+            why = "нет перпа Binance"
+            if s:
+                q, day = day_candles(s, t0)["qv"], t0.floor("D")
+                old = (q[q.index < day] > 0).sum() >= 7
+                ok = old and min(q.get(day, 0), q.get(day - DAY, 0)) > 0
+                why = "" if ok else "перп моложе 7 дней или не торговался"
+            out.append(dict(t0=t0, token=tk, sym=s, why=why))
+    return out
+
+
+def similar(e: dict) -> float | None:
+    """Монета минус похожие по обороту: 7 дней с первой полуночи после 19 часов, без стопа. Только
+    когда вышли месячные архивы."""
+    from scripts import verify_upbit_listing as v
+    from scripts.measure_trend_basket import symbols
+    day = e["t0"].tz_localize(None).normalize()
+    a, b = day + 2 * DAY, day + 9 * DAY
+    if not hasattr(similar, "pool"):
+        have = {s: v.read_daily(s) for s in symbols()}
+        similar.pool = {s: (x["qv"], v.open_of(s), v.day_funding(s)) for s, x in have.items()
+                        if x is not None and x.index[-1] >= FWD_START.tz_localize(None)}
+    pool = similar.pool
+    if e["sym"] not in pool or b not in pool[e["sym"]][1].index:
+        return None
+
+    def move(s: str) -> float:
+        _, o, f = pool[s]
+        if a not in o.index or b not in o.index:
+            return math.nan
+        return 1 - o[b] / o[a] + float(f[(f.index >= a) & (f.index < b)].sum())
+
+    base = pool[e["sym"]][0].get(day - DAY, 0)
+    near = {x["sym"] for x in similar.events if abs((x["t0"] - e["t0"]).days) <= 10}
+    peers = [move(s) for s, (q, _, _) in pool.items()
+             if s not in near and base / 2 <= q.get(day - DAY, 0) <= base * 2]
+    return move(e["sym"]) - float(np.nanmean(peers)) if peers else None
+
+
+def cmd_forward(_a) -> None:
+    now = pd.Timestamp.now("UTC")
+    ev = forward_events(df.live_perps())
+    similar.events = [e for e in ev if not e["why"]]
+    rows = []
+    print(f"№36-В: объявлений о паре к воне после 13.11.2026 — {len(ev)}, по правилу "
+          f"{len(similar.events)}")
+    for e in ev:
+        t_in = e["t0"].ceil("min") + B.delay
+        head = f"  {e['t0']:%d.%m %H:%M} {e['token']:9s}"
+        if e["why"]:
+            print(f"{head} не берём: {e['why']}")
+            continue
+        end = min(now, t_in + B.hold + HOUR)
+        if t_in >= now:
+            print(f"{head} вход {t_in:%d.%m %H:%M} UTC")
+            continue
+        m1 = df.klines_1m(e["sym"], t_in - HOUR, end)
+        m1 = m1[m1["vol"] > 0]
+        fu = df.funding(e["sym"], t_in, end)
+        r = trade(m1, fu, t_in, B, SLIP, 5 * MIN)
+        if r is None:                                  # ещё открыта: сработал ли уже стоп
+            part = replace(B, hold=(m1.index[-1] - t_in).floor("min"))
+            r = trade(m1, fu, t_in, part, SLIP, 5 * MIN)
+            if r is None or r["how"] != "стоп":
+                now_net = "" if r is None else f", сейчас {r['net']:+.1%}"
+                print(f"{head} открыта до {t_in + B.hold:%d.%m %H:%M} UTC{now_net}")
+                continue
+        ex = similar(e)
+        rows.append(dict(e, ex=ex, **r))
+        vs = f", против похожих {ex:+.1%}" if ex is not None else ""
+        print(f"{head} {r['net']:+.1%} ({r['how']}; цена {r['gross']:+.1%}, фандинг "
+              f"{r['fund']:+.1%}){vs}")
+    if not rows:
+        print("закрытых сделок пока нет")
+        return
+    t = pd.DataFrame(rows).sort_values("t_exit")
+    eq = (1 + 0.10 * t["net"]).cumprod()
+    dd = float((1 - eq / eq.cummax().clip(lower=1.0)).max())
+    x = t["ex"].dropna().astype(float)
+    print(f"закрыто {len(t)}: в среднем {t['net'].mean():+.2%}, медиана {t['net'].median():+.2%}, "
+          f"в плюсе {(t['net'] > 0).mean():.0%}; по 10% на сделку {eq.iloc[-1] - 1:+.1%}, просадка "
+          f"{dd:.1%}")
+    if len(x):
+        print(f"против похожих монет: {x.mean():+.2%} (сделок {len(x)}, нужно не меньше +2.5%)")
+    if dd >= 0.20:
+        print("ДОСРОЧНО ЗАКРЫТЬ: просадка 20%")
+    elif len(t) >= FWD_N or now >= FWD_END:
+        print("ПОРА ПОДВОДИТЬ ИТОГ")
+    else:
+        print(f"итог — на {FWD_N} сделках или {FWD_END:%d.%m.%Y}")
+
+
 def selftest() -> None:
     assert tickers("만트라(MANTRA) 거래지원 종료 안내 (12/14 15:00)") == []
     assert tickers("생텀(SANC) 신규 거래지원 안내 (KRW, BTC, USDT 마켓)") == ["SANC"]
@@ -316,10 +453,11 @@ def selftest() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for c in ("fetch", "run", "selftest"):
+    for c in ("fetch", "run", "forward", "selftest"):
         sub.add_parser(c)
     a = ap.parse_args()
-    {"fetch": cmd_fetch, "run": cmd_run, "selftest": lambda _a: selftest()}[a.cmd](a)
+    {"fetch": cmd_fetch, "run": cmd_run, "forward": cmd_forward,
+     "selftest": lambda _a: selftest()}[a.cmd](a)
 
 
 if __name__ == "__main__":
