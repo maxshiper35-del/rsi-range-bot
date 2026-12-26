@@ -343,6 +343,9 @@ def cmd_forward(_a) -> None:
     from scripts.measure_funding_basket_next import WIDE  # №40-В: места 1–60, 20 на 20
     forward_line("№32-В", RULE, FWD_DD, p, x, idx)
     forward_line("№40-В", WIDE, WIDE_DD, p, x, idx)
+    from scripts import measure_basket_bingx as bx  # №47-В: та же корзина, ставки BingX
+    bx.fetch(p, x, idx)
+    forward_line("№47-В", WIDE, WIDE_DD, dict(p, f=bx.rates(p, idx)[0]), x, idx)
 
 
 def forward_line(name: str, r: Rule, dd: float, p: dict, x: dict, idx: pd.DatetimeIndex) -> None:

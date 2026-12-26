@@ -133,6 +133,19 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rsirange.webapp.plis
 Проверка: `/health` в боте (тик поллера, бэкап, executor), дашборд открывается,
 `sqlite3 data/signals.db "PRAGMA integrity_check"`.
 
+## Приоритет бота (26.12.2026)
+
+В плисте бота появился `ProcessType = Interactive`: без него launchd ограничивает процессор и диск, и при загруженном Mac
+часовой такт опаздывает на минуты. Действует после переустановки агента, не в HH:58–HH:03 UTC:
+
+```bash
+cp "/Users/mac/bot ctypto/deploy/launchagents/com.rsirange.bot.plist" ~/Library/LaunchAgents/
+launchctl bootout gui/$(id -u)/com.rsirange.bot; sleep 5
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rsirange.bot.plist
+```
+
+Проверка: `ps -o pri -p $(pgrep -f app.delivery.bot)` — 31 вместо 20.
+
 ## «Если X — делай Y»
 
 Короткий runbook для владельца и разбор простоев 16–29.10 —

@@ -30,6 +30,7 @@ SEEK = pd.Timestamp("2025-12-01")                    # раньше BingX ста
 ORDERS = (50, 200, 1000)                             # размер рыночной заявки, $
 POOL = 120                                           # монеты, что были в первых 120 по обороту
 DAY = pd.Timedelta(days=1)
+STEP = 40 * DAY                                      # ставка раз в час — 960 строк, меньше 1000
 
 
 def root():
@@ -60,18 +61,20 @@ def bare(s: str) -> str:
 
 
 def pairs(names: list[str]) -> dict[str, str]:
-    """Перп Binance → контракт BingX: то же имя, потом та же монета с другим множителем."""
-    have = {c["symbol"].removesuffix("-USDT") for c in get("contracts")
-            if c["symbol"].endswith("-USDT")}
+    """Перп Binance → контракт BingX: то же имя, потом имя на экране (TRUMPSOL показан как TRUMP),
+    потом та же монета с другим множителем. Чужую под тем же именем отсеет сверка цен."""
+    cs = [c for c in get("contracts") if c["symbol"].endswith("-USDT")]
     by: dict[str, str] = {}
-    for h in sorted(have):
-        by.setdefault(bare(h), h)
+    for f in (lambda c: c["symbol"], lambda c: c["displayName"],
+              lambda c: bare(c["symbol"].removesuffix("-USDT"))):
+        for c in sorted(cs, key=lambda c: c["symbol"]):
+            by.setdefault(f(c).removesuffix("-USDT"), c["symbol"])
     out = {}
     for s in names:
         b = s.removesuffix("USDT")
-        hit = b if b in have else by.get(bare(b))
+        hit = by.get(b) or by.get(bare(b))
         if hit:
-            out[s] = f"{hit}-USDT"
+            out[s] = hit
     return out
 
 
@@ -86,23 +89,52 @@ def universe(p: dict, x: dict, idx: pd.DatetimeIndex) -> list[str]:
 def cmd_fetch(_a) -> None:
     idx = pd.date_range(fb.D0, fb.D1, freq="D")
     p = fb.panel(idx)
-    pr = pairs(universe(p, fb.features(p), idx))
-    (root() / "pairs.json").write_text(json.dumps(pr, indent=0))
-    print(f"монет {len(pr)}")
+    fetch(p, fb.features(p), idx)
+
+
+def fetch(p: dict, x: dict, idx: pd.DatetimeIndex) -> None:
+    """Список пар и ставки по последний день idx. Пара, что была хоть раз, остаётся навсегда: монету
+    BingX может снять, а в корзине она была."""
+    f = root() / "pairs.json"
+    pr = pairs(universe(p, x, idx))
+    old = json.loads(f.read_text()) if f.exists() else {}
+    pr = pr | {s: b for s, b in old.items() if s not in pr}
+    f.write_text(json.dumps(pr, indent=0))
+    asked = 0
     for n, (s, b) in enumerate(pr.items(), 1):
-        f = root() / f"{s}.csv"
-        if not f.exists():
-            rows, a, end = [], SEEK.value // 10**6, (fb.D1 + DAY).value // 10**6
-            while True:                              # за раз — 1000 последних ставок окна
-                got = get(f"fundingRate?symbol={b}&startTime={a}&endTime={end}&limit=1000")
-                rows += [(r["fundingTime"], r["fundingRate"], r["markPrice"]) for r in got]
-                if len(got) < 1000 or min(r["fundingTime"] for r in got) >= end:
-                    break
-                end = min(r["fundingTime"] for r in got)
-            d = pd.DataFrame(rows, columns=["t", "r", "px"]).drop_duplicates("t").sort_values("t")
-            d.to_csv(f, index=False)
+        asked += refill(s, b, idx[-1] + DAY)
         if n % 25 == 0 or n == len(pr):
-            print(f"  {n}/{len(pr)} {time.strftime('%H:%M:%S')}", flush=True)
+            print(f"  {n}/{len(pr)} запросов {asked} {time.strftime('%H:%M:%S')}", flush=True)
+
+
+def refill(s: str, b: str, end: pd.Timestamp) -> int:
+    """Дочитать ставки окнами по STEP. Длинное окно биржа иногда отдаёт обрезанным и об этом не
+    говорит, поэтому окно с дырой длиннее 8 часов спрашиваем ещё раз."""
+    f = root() / f"{s}.csv"
+    d = pd.read_csv(f) if f.exists() else pd.DataFrame(columns=["t", "r", "px"])
+    n, a = 0, SEEK
+    while a < end:
+        z = min(a + STEP, end)
+        for _ in range(2):
+            if whole(d["t"], a, z):
+                break
+            got = get(f"fundingRate?symbol={b}&startTime={a.value // 10**6}"
+                      f"&endTime={z.value // 10**6}&limit=1000")
+            n += 1
+            new = pd.DataFrame([(r["fundingTime"], r["fundingRate"], r["markPrice"]) for r in got],
+                               columns=["t", "r", "px"])
+            d = (pd.concat([d, new]) if len(d) else new).drop_duplicates("t").sort_values("t")
+        a = z
+    d.to_csv(f, index=False)
+    return n
+
+
+def whole(t: pd.Series, a: pd.Timestamp, z: pd.Timestamp) -> bool:
+    """Между a и z нет перерыва длиннее 8 часов."""
+    x = t.to_numpy(dtype=float)
+    x = np.sort(x[(x >= a.value / 1e6) & (x <= z.value / 1e6)])
+    x = np.concatenate([[a.value / 1e6], x, [z.value / 1e6]])
+    return bool(np.diff(x).max() <= 8.1 * 3.6e6)
 
 
 def daily(s: str, idx: pd.DatetimeIndex, close: np.ndarray) -> np.ndarray | None:
@@ -117,7 +149,8 @@ def daily(s: str, idx: pd.DatetimeIndex, close: np.ndarray) -> np.ndarray | None
     ratio = (px / close).median()
     if not same(ratio):
         return None
-    return d["r"].astype(float).groupby(day.to_numpy()).sum().reindex(idx).to_numpy()
+    g = d["r"].astype(float).groupby(day.to_numpy())
+    return g.sum().where(g.size() >= 3).reindex(idx).to_numpy()    # неполные сутки — нет ставки
 
 
 def same(ratio: float) -> bool:
@@ -128,12 +161,9 @@ def same(ratio: float) -> bool:
     return abs(k - 3 * round(k / 3)) < 0.05
 
 
-def cmd_run(_a) -> None:
-    idx = pd.date_range(fb.D0, fb.D1, freq="D")
-    p = fb.panel(idx)
-    x = fb.features(p)
-    g = np.full(p["f"].shape, np.nan)
-    wrong = []
+def rates(p: dict, idx: pd.DatetimeIndex) -> tuple[np.ndarray, list[str]]:
+    """Ставки BingX той же формы, что p["f"], и тикеры, под которыми там другая монета."""
+    g, wrong = np.full(p["f"].shape, np.nan), []
     for j, s in enumerate(p["names"]):
         if (root() / f"{s}.csv").exists():
             v = daily(s, idx, p["c"][j])
@@ -141,7 +171,23 @@ def cmd_run(_a) -> None:
                 wrong.append(s)
             else:
                 g[j] = v
+    return g, wrong
+
+
+def small(p: dict, x: dict, t0: int, usd: int) -> float:
+    """Доля оборота в заявках меньше 2 $: BingX их не принимает. usd — капитал."""
+    w = np.array([fb.weights(p, x, t, WIDE)[0] for t in range(t0, p["f"].shape[1])])
+    d = np.abs(w[WIDE.hold:] - w[:-WIDE.hold]) / WIDE.hold * usd
+    return float(d[d < 2].sum() / d.sum())
+
+
+def cmd_run(_a) -> None:
+    idx = pd.date_range(fb.D0, fb.D1, freq="D")
+    p = fb.panel(idx)
+    x = fb.features(p)
+    g, wrong = rates(p, idx)
     z = dict(p, f=g)
+    same = dict(p, f=np.where(np.isfinite(g), p["f"], np.nan))      # ставки Binance, монеты BingX
     n = np.isfinite(g).sum(axis=0)
     t0 = int(np.flatnonzero(n >= 100)[0]) + WIDE.win + 1
     q = np.arange(len(idx)) >= t0 + WIDE.hold        # все семь частей уже открыты
@@ -153,12 +199,12 @@ def cmd_run(_a) -> None:
         k = m > 0
         miss.append((~np.isfinite(g[k, t - 1])).sum())
     res = {}
-    for nm, y in (("Binance", p), ("BingX", z)):
+    for nm, y in (("Binance", p), ("BingX", z), ("ставки Binance, но только монеты BingX", same)):
         s = fb.simulate(y, x, WIDE, t0)
         r = pd.Series(s["net"], index=idx)[q]
         yr = 365 / q.sum()
         res[nm] = (stats(r), r, s)
-        print(f"  {nm:8s} {fmt(stats(r))} | в год: цена {s['price'][q].sum() * yr:+.1%}, фандинг "
+        print(f"  {nm}: {fmt(stats(r))} | в год: цена {s['price'][q].sum() * yr:+.1%}, фандинг "
               f"{s['fund'][q].sum() * yr:+.1%}, издержки {-s['cost'][q].sum() * yr:+.1%}")
     both = np.isfinite(g[:, q]) & np.isfinite(p["f"][:, q])
     u, v = g[:, q][both], p["f"][:, q][both]
@@ -183,7 +229,10 @@ def cmd_run(_a) -> None:
           "не переносится" if len(crit) == 3 else "нет снимков стакана")
     for v in ORDERS if d else ():
         m, h = cost(d, v)
-        print(f"  заявка ${v}: проскальзывание в среднем {m:.3%}, 90% веса до {h:.3%}")
+        print(f"  заявка ${v}: проскальзывание в среднем {m:.3%}, 90% веса до {h:.3%} "
+              f"(снимков {len(d)})")
+    print("  доля оборота в заявках меньше 2 $: " + ", ".join(
+        f"капитал ${u} — {small(z, x, t0, u):.0%}" for u in (300, 1000, 3000)))
 
 
 def cost(d: list[dict], usd: int) -> tuple[float, float]:
@@ -211,26 +260,30 @@ def walk(book: dict, usd: int, buy: bool) -> float:
 
 def cmd_depth(_a) -> None:
     """Стаканы монет корзины на последний день истории; вес — доля монеты в корзине."""
-    idx = pd.date_range(fb.D0, fb.D1, freq="D")
-    p = fb.panel(idx)
-    w, _ = fb.weights(p, fb.features(p), len(idx) - 1, WIDE)
+    f = root() / "basket.json"
+    if not f.exists():
+        idx = pd.date_range(fb.D0, fb.D1, freq="D")
+        p = fb.panel(idx)
+        w, _ = fb.weights(p, fb.features(p), len(idx) - 1, WIDE)
+        f.write_text(json.dumps({p["names"][j]: abs(float(w[j])) for j in np.flatnonzero(w)}))
+    w = json.loads(f.read_text())
     pr, coins = json.loads((root() / "pairs.json").read_text()), []
-    for j in np.flatnonzero(w):
-        s = p["names"][j]
+    for s in w:
         if s in pr:
             b = get(f"depth?symbol={pr[s]}&limit=100")
             if b and b["bids"] and b["asks"]:
-                coins.append(dict(s=s, w=abs(float(w[j])),
-                                  cost={str(v): (walk(b, v, True) + walk(b, v, False)) / 2
-                                        for v in ORDERS}))
+                coins.append(dict(s=s, w=w[s], cost={
+                    str(v): (walk(b, v, True) + walk(b, v, False)) / 2 for v in ORDERS}))
     with (root() / "depth.jsonl").open("a") as f:
         f.write(json.dumps(dict(at=pd.Timestamp.now("UTC").isoformat(), coins=coins)) + "\n")
-    print(f"{time.strftime('%H:%M')} стаканов {len(coins)} из {int((w != 0).sum())}")
+    print(f"{time.strftime('%H:%M')} стаканов {len(coins)} из {len(w)}")
 
 
 def selftest() -> None:
     assert [bare(s) for s in ("1000PEPE", "1MBABYDOGE", "1INCH")] == ["PEPE", "BABYDOGE", "1INCH"]
     assert same(1.01) and same(1000.0) and same(0.001) and not same(1.5) and not same(10.0)
+    t = pd.Series([SEEK.value // 10**6 + k * 28_800_000 for k in range(1, 6)])
+    assert whole(t, SEEK, SEEK + 2 * DAY) and not whole(t.drop(2), SEEK, SEEK + 2 * DAY)
     b = dict(bids=[["99", "1"]], asks=[["101", "1"]], bidsCoin=[["99", "1"], ["98", "5"]],
              asksCoin=[["102", "5"], ["101", "1"]])
     assert math.isclose(walk(b, 101, True), 0.01) and walk(b, 10**6, True) == 0.05

@@ -50,6 +50,11 @@
     <key>ThrottleInterval</key>
     <integer>10</integer>
 
+    <!-- Без этого launchd сам придерживает процессор и диск (man launchd.plist). 25.12.2026 Mac был
+         загружен рендером видео, и часовой такт бота растянулся с 30–90 секунд до 406. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
     <!-- только некаугнутый stdout/stderr (краши до инициализации логгера); основной
          лог пишет сам процесс в LOG_FILE с ротацией -->
     <key>StandardOutPath</key>

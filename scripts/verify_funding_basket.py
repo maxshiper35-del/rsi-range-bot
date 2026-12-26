@@ -2,9 +2,10 @@
 фандинга, вход с задержкой. Из основного скрипта ничего не берётся, кроме списка символов №31.
 
   export DATA_ROOT="/Users/mac/bot ctypto/data"
-  .venv/bin/python -m scripts.verify_funding_basket [wide]
+  .venv/bin/python -m scripts.verify_funding_basket [wide | bingx]
 
 wide — №40-В: 60 монет, 20 на 20, издержки 0.105% на сторону.
+bingx — то же, но сигнал и выплаты по ставкам BingX (№47), с декабря 2025.
 
 Чем отличается от основного расчёта:
   * цены — часовые свечи, вход и выход через 0, 1, 6 и 24 часа после решения;
@@ -23,10 +24,12 @@ from scripts.binance_metrics_fetch import HOST, fetch, run_calls
 from scripts.binance_metrics_fetch import root as bm_root
 from scripts.measure_trend_basket import symbols
 
-START, END = pd.Timestamp("2021-01-01"), pd.Timestamp("2026-11-30")
-TOP, SIDE, COST = (60, 20, 0.00105) if "wide" in sys.argv[1:] else (30, 10, 0.00075)
+BINGX = "bingx" in sys.argv[1:]
+START, END = pd.Timestamp("2025-12-05" if BINGX else "2021-01-01"), pd.Timestamp("2026-11-30")
+TOP, SIDE, COST = (60, 20, 0.00105) if BINGX or "wide" in sys.argv[1:] else (30, 10, 0.00075)
 DELAYS = (0, 1, 6, 24)
-PARTS = {"P1": (2021, 2022), "P2": (2023, 2024), "P3": (2025, 2026), "всё": (2021, 2026)}
+PARTS = {"всё": (2025, 2026)} if BINGX else \
+    {"P1": (2021, 2022), "P2": (2023, 2024), "P3": (2025, 2026), "всё": (2021, 2026)}
 
 
 def read_daily(s: str) -> pd.DataFrame | None:
@@ -43,6 +46,15 @@ def read_daily(s: str) -> pd.DataFrame | None:
     d = d[d["qv"] > 0]
     d["day"] = pd.to_datetime(d["t"], unit="ms").dt.normalize()
     return d.set_index("day")
+
+
+def bingx_events(s: str) -> pd.Series:
+    f = bm_root().parent / "bingx_funding" / f"{s}.csv"
+    if not f.exists():
+        return pd.Series(dtype=float)
+    e = pd.read_csv(f).drop_duplicates("t").sort_values("t")
+    t = pd.to_datetime(e["t"], unit="ms").dt.round("min")
+    return pd.Series(e["r"].to_numpy(float), index=t)
 
 
 def read_events(s: str) -> pd.Series:
@@ -85,7 +97,7 @@ def picks() -> tuple[pd.DataFrame, dict]:
         d = read_daily(s)
         if d is None or len(d) < 90:
             continue
-        e = read_events(s)
+        e = bingx_events(s) if BINGX else read_events(s)
         if not len(e):
             continue
         ev[s] = e
