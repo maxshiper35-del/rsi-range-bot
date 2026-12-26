@@ -1,5 +1,5 @@
-"""Независимая сверка №39 (шорт через сутки после листинга на Coinbase и Bithumb): свой отбор
-событий, часовые свечи, расчёт сделки из verify_upbit_listing. Потом все четыре биржи вместе.
+"""Независимая сверка №39 и №42 (шорт через сутки после листинга на Coinbase, Bithumb, Kraken, OKX):
+свой отбор событий, часовые свечи, расчёт сделки из verify_upbit_listing. Потом все шесть бирж.
 
   export DATA_ROOT="/Users/mac/bot ctypto/data"
   .venv/bin/python -m scripts.verify_venue_listing
@@ -23,6 +23,7 @@ OLD_NAME = {"RENDER": "RNDR", "POL": "MATIC", "S": "FTM", "SKY": "MKR", "A": "EO
             "KAIA": "KLAY", "SYRUP": "MPL", "AWE": "STPT", "MNT": "BIT"}
 SKIP = {"USDC", "USDT", "DAI", "PAXG", "XAUT", "USDE", "USD1", "RLUSD", "PYUSD", "USDS", "EURC"}
 FROM, TO = pd.Timestamp("2021-01-01"), pd.Timestamp("2026-11-13")
+OLD = ("upbit", "binance", "coinbase", "bithumb")
 
 
 def binance_spot() -> list[tuple[pd.Timestamp, str]]:
@@ -48,13 +49,21 @@ def first(venue: str) -> list[tuple[pd.Timestamp, str]]:
     return sorted((ts, w) for w, ts in got.items() if OLD_NAME.get(w) not in got)
 
 
+def first42(venue: str) -> list[tuple[pd.Timestamp, str]]:
+    """Kraken и OKX: тикер → [пара, время, цена биржи к цене перпа]; чужие монеты — вон."""
+    x = json.loads((RES / "venues" / f"{venue}_first.json").read_text())
+    return sorted((pd.Timestamp(t[:19]), w) for w, (_, t, r) in x.items()
+                  if t and r and abs(np.log(r)) <= 0.29)
+
+
 def main() -> None:
     have = {s: d for s in symbols() if (d := read_daily(s)) is not None}
     bad = {k for k, r in json.loads((RES / "venues" / "price_check.json").read_text()).items()
            if not r or abs(np.log(r)) > 0.29}
     rows = []
     for venue, lst in (("upbit", v.notices()), ("binance", binance_spot()),
-                       ("coinbase", first("coinbase")), ("bithumb", first("bithumb"))):
+                       ("coinbase", first("coinbase")), ("bithumb", first("bithumb")),
+                       ("kraken", first42("kraken")), ("okx", first42("okx"))):
         for ts, w in lst:
             s = next((x for x in (f"{w}USDT", f"1000{w}USDT", f"1000000{w}USDT", f"1M{w}USDT")
                       if x in have), None)
@@ -74,13 +83,15 @@ def main() -> None:
 
     rule = {"upbit": lambda r: False, "binance": lambda r: near(r, ("upbit",)),
             "coinbase": lambda r: near(r, ("upbit", "binance")) or near(r, ("bithumb",), True),
-            "bithumb": lambda r: near(r, ("upbit", "binance")) or near(r, ("coinbase",), True)}
+            "bithumb": lambda r: near(r, ("upbit", "binance")) or near(r, ("coinbase",), True),
+            "kraken": lambda r: near(r, OLD) or near(r, ("okx",), True),
+            "okx": lambda r: near(r, OLD) or near(r, ("kraken",), True)}
     e = e[[not rule[r.venue](r) for r in e.itertuples()]].reset_index(drop=True)
     fund = {s: read_events(s) for s in e["sym"].unique()}
     px = {k: v.candles(r.sym, r.ts, r.ts + 17 * DAY) for k, r in e.iterrows()}
     e["net"] = [v.short(px[k], fund[r.sym], r.ts + DAY, 7, 0.30) for k, r in e.iterrows()]
     print("== Сверка с основным расчётом")
-    for venue in ("coinbase", "bithumb"):
+    for venue in ("coinbase", "bithumb", "kraken", "okx"):
         t = pd.read_pickle(RES / "venues" / f"trades_{venue}.pkl")
         m = e[e["venue"] == venue].merge(t[["token", "net"]], on="token", how="outer",
                                          suffixes=("", "_main"), indicator=True)
@@ -107,22 +118,22 @@ def main() -> None:
     e["dif"] = dif
 
     print("\n== По биржам: сделка по часовым свечам; против похожих монет, дни 2–9")
-    for nm, g in [*e.groupby("venue", sort=False), ("все четыре", e),
-                  ("без Bithumb", e[e["venue"] != "bithumb"])]:
+    for nm, g in [*e.groupby("venue", sort=False), ("Kraken и OKX", e[~e["venue"].isin(OLD)]),
+                  ("все шесть", e)]:
         print(f"  {nm:12s} {v.ci(g['net'], g['day'])}\n  {'':12s} против похожих "
               f"{v.ci(g['dif'], g['day'])}")
-    print("\n== По годам, все четыре")
+    print("\n== По годам, все шесть")
     for y, g in e.groupby(e["ts"].dt.year):
         print(f"  {y}: n {len(g)}, net {g['net'].mean():+.2%}, медиана {g['net'].median():+.2%}, "
               f"против похожих {g['dif'].mean():+.2%}")
-    print("\n== Чувствительность, все четыре (описательно)")
+    print("\n== Чувствительность, все шесть (описательно)")
     for d_in, hold, st in ((1, 3, 0.3), (1, 14, 0.3), (1, 7, 0.2), (1, 7, 0.5), (1, 7, 9.0),
                            (3, 7, 0.3), (7, 7, 0.3)):
         z = pd.Series([v.short(px[k], fund[r.sym], r.ts + d_in * DAY, hold, st)
                        for k, r in e.iterrows()], index=e.index)
         print(f"  вход через {d_in} сут, {hold:2d} дн, стоп {st:4.0%}: {v.ci(z, e['day'])}")
     print("\n== Счёт: 10% капитала на сделку, все биржи подряд")
-    for nm, g in (("все четыре", e), ("Upbit, Binance, Coinbase", e[e["venue"] != "bithumb"])):
+    for nm, g in (("все шесть", e), ("Upbit, Binance, Coinbase", e[e["venue"].isin(OLD[:3])])):
         g = g.dropna(subset=["net"]).assign(end=lambda x: x["ts"] + 8 * DAY).sort_values("end")
         for y0 in (2021, 2023, 2025):
             z = g[g["ts"].dt.year >= y0]

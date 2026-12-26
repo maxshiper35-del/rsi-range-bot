@@ -94,7 +94,7 @@ def series(d: pd.DataFrame, cost: float, year: int, const: float | None = None) 
 
 def book(parts: list[pd.Series], idx: pd.DatetimeIndex) -> pd.Series:
     """Активы поровну; у фондов в выходные ноль."""
-    return pd.concat(parts, axis=1).reindex(idx).fillna(0.0).mean(axis=1)
+    return pd.concat(parts, axis=1, sort=True).reindex(idx).fillna(0.0).mean(axis=1)
 
 
 def ci(s: pd.Series, lo: float = 2.5) -> tuple[float, float]:
